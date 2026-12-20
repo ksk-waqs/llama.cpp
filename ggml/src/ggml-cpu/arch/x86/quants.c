@@ -1083,6 +1083,210 @@ void ggml_vec_dot_mxfp4_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const vo
     *s = sumf;
 }
 
+#if defined(GGML_CPU_NVFP4_AVX512)
+// Внутри цикла по K вызов на каждую половину блока мешает держать суммы в регистрах.
+#if defined(_MSC_VER)
+#define NVFP4_INLINE static __forceinline
+#elif defined(__GNUC__)
+#define NVFP4_INLINE static inline __attribute__((always_inline))
+#else
+#define NVFP4_INLINE static inline
+#endif
+
+struct nvfp4_pair {
+    __m512i mag;
+    __mmask64 sign;
+    __m512 scale;
+};
+
+struct nvfp4_sum {
+    __m512 lo;
+    __m512 hi;
+};
+
+// Сдвиг на семь бит даёт FP16 с тем же порядком и мантиссой. Множитель 128 компенсирует
+// разность смещений порядка и деление на два в ggml_ue4m3_to_fp32, включая субнормальные числа.
+NVFP4_INLINE __m512 nvfp4_scales(__m128i raw) {
+    const __m128i mask = _mm_set1_epi8(0x7f);
+    // Как в ggml_ue4m3_to_fp32, нулю равен сам код 0x7f. У остальных отбрасываем старший бит.
+    const __m128i codes = _mm_andnot_si128(_mm_cmpeq_epi8(raw, mask), _mm_and_si128(raw, mask));
+    const __m256i halves = _mm256_slli_epi16(_mm256_cvtepu8_epi16(codes), 7);
+    return _mm512_mul_ps(_mm512_cvtph_ps(halves), _mm512_set1_ps(128.0f));
+}
+
+NVFP4_INLINE __m512i nvfp4_weights(const block_nvfp4 * a, const block_nvfp4 * b) {
+    const __m256i lo = _mm256_loadu_si256((const __m256i *) a->qs);
+    const __m256i hi = _mm256_loadu_si256((const __m256i *) b->qs);
+    return _mm512_inserti64x4(_mm512_castsi256_si512(lo), hi, 1);
+}
+
+NVFP4_INLINE struct nvfp4_pair nvfp4_unpack(__m512i qs, __m512 scales, __m512i ix, __m512i is) {
+    const __m512i lut = _mm512_broadcast_i32x4(_mm_loadu_si128((const __m128i *) kvalues_fp4));
+    const __m512i packed = _mm512_permutexvar_epi64(ix, qs);
+    const __m512i nibbles = _mm512_mask_srli_epi16(packed, 0xf0f0f0f0, packed, 4);
+    struct nvfp4_pair w;
+    w.mag = _mm512_shuffle_epi8(lut, _mm512_and_si512(nibbles, _mm512_set1_epi8(7)));
+    w.sign = _mm512_test_epi8_mask(nibbles, _mm512_set1_epi8(8));
+    w.scale = _mm512_permutexvar_ps(is, scales);
+    return w;
+}
+
+// Разделяем два размера явно. Так MSVC убирает обработку восьмёрки из цикла для коротких групп.
+enum nvfp4_kernel {
+    NVFP4_NARROW,
+    NVFP4_WIDE,
+    NVFP4_WIDE_VNNI,
+};
+
+#if defined(_MSC_VER) && _MSC_VER >= 1920 && !defined(__clang__) && !defined(__AVX512VNNI__)
+#define NVFP4_RUNTIME_VNNI
+#endif
+
+NVFP4_INLINE __m512 nvfp4_madd(__m512 sum, const struct nvfp4_pair * w, __m512i q8, __m512 dy, enum nvfp4_kernel kernel) {
+    UNUSED(kernel);
+#if defined(__AVX512VNNI__)
+    const __m512i p = _mm512_dpbusd_epi32(_mm512_setzero_si512(), w->mag, q8);
+#else
+    const __m512i p =
+#if defined(NVFP4_RUNTIME_VNNI)
+            kernel == NVFP4_WIDE_VNNI ? _mm512_dpbusd_epi32(_mm512_setzero_si512(), w->mag, q8) :
+#endif
+            _mm512_madd_epi16(_mm512_maddubs_epi16(w->mag, q8), _mm512_set1_epi16(1));
+#endif
+    return _mm512_fmadd_ps(_mm512_mul_ps(w->scale, dy), _mm512_cvtepi32_ps(p), sum);
+}
+
+NVFP4_INLINE void nvfp4_accumulate(struct nvfp4_sum * s, const struct nvfp4_pair * a, const struct nvfp4_pair * b,
+        const char * acts, enum nvfp4_kernel kernel) {
+    const block_q8_0 * y = (const block_q8_0 *) acts;
+    const __m512i pos = _mm512_broadcast_i64x4(_mm256_loadu_si256((const __m256i *) y->qs));
+    // Отрицание в восьми битах сохраняет поведение _mm256_sign_epi8 для -128.
+    const __m512 dy = _mm512_set1_ps(GGML_CPU_FP16_TO_FP32(y->d));
+    s->lo = nvfp4_madd(s->lo, a, _mm512_mask_sub_epi8(pos, a->sign, _mm512_setzero_si512(), pos), dy, kernel);
+    s->hi = nvfp4_madd(s->hi, b, _mm512_mask_sub_epi8(pos, b->sign, _mm512_setzero_si512(), pos), dy, kernel);
+}
+
+NVFP4_INLINE void nvfp4_half(struct nvfp4_sum * s, __m512i w0, __m512i w1, __m512 scales,
+        const char * y, size_t by, int cols, int h, enum nvfp4_kernel kernel) {
+    const __m512i ix = h == 0 ? _mm512_set_epi64(5,5,4,4,1,1,0,0) : _mm512_set_epi64(7,7,6,6,3,3,2,2);
+    const __m512i is0 = h == 0 ? _mm512_set_epi32(5,5,5,5,4,4,4,4,1,1,1,1,0,0,0,0)
+                               : _mm512_set_epi32(7,7,7,7,6,6,6,6,3,3,3,3,2,2,2,2);
+    const __m512i is1 = h == 0 ? _mm512_set_epi32(13,13,13,13,12,12,12,12,9,9,9,9,8,8,8,8)
+                               : _mm512_set_epi32(15,15,15,15,14,14,14,14,11,11,11,11,10,10,10,10);
+    const struct nvfp4_pair a = nvfp4_unpack(w0, scales, ix, is0);
+    const struct nvfp4_pair b = nvfp4_unpack(w1, scales, ix, is1);
+    nvfp4_accumulate(&s[0], &a, &b, y, kernel);
+    if (cols >= 2) nvfp4_accumulate(&s[1], &a, &b, y + by, kernel);
+    if (cols >= 3) nvfp4_accumulate(&s[2], &a, &b, y + 2*by, kernel);
+    if (cols >= 4) nvfp4_accumulate(&s[3], &a, &b, y + 3*by, kernel);
+    if (kernel != NVFP4_NARROW) {
+#if defined(_MSC_VER) && !defined(__clang__)
+        // Ограничиваем опережающие загрузки, иначе MSVC вытесняет суммы из регистров.
+        _ReadBarrier();
+#endif
+        nvfp4_accumulate(&s[4], &a, &b, y + 4*by, kernel);
+        nvfp4_accumulate(&s[5], &a, &b, y + 5*by, kernel);
+        nvfp4_accumulate(&s[6], &a, &b, y + 6*by, kernel);
+        nvfp4_accumulate(&s[7], &a, &b, y + 7*by, kernel);
+    }
+}
+
+NVFP4_INLINE __m128i nvfp4_load_scales(const block_nvfp4 * x) {
+    int32_t bits;
+    memcpy(&bits, x->d, sizeof(bits));
+    return _mm_cvtsi32_si128(bits);
+}
+
+NVFP4_INLINE void nvfp4_block(struct nvfp4_sum * s, const char * x, size_t bx,
+        const char * y, size_t by, int cols, enum nvfp4_kernel kernel) {
+    const block_nvfp4 * x0 = (const block_nvfp4 *) (x + 0*bx);
+    const block_nvfp4 * x1 = (const block_nvfp4 *) (x + 1*bx);
+    const block_nvfp4 * x2 = (const block_nvfp4 *) (x + 2*bx);
+    const block_nvfp4 * x3 = (const block_nvfp4 *) (x + 3*bx);
+    const __m128i d01 = _mm_unpacklo_epi32(nvfp4_load_scales(x0), nvfp4_load_scales(x1));
+    const __m128i d23 = _mm_unpacklo_epi32(nvfp4_load_scales(x2), nvfp4_load_scales(x3));
+    const __m512 scales = nvfp4_scales(_mm_unpacklo_epi64(d01, d23));
+    const __m512i w0 = nvfp4_weights(x0, x1);
+    const __m512i w1 = nvfp4_weights(x2, x3);
+    // Каждая половина zmm ведёт восемь независимых накопителей одной строки в исходном порядке AVX2.
+    nvfp4_half(s, w0, w1, scales, y, by, cols, 0, kernel);
+    nvfp4_half(s, w0, w1, scales, y + sizeof(block_q8_0), by, cols, 1, kernel);
+}
+
+NVFP4_INLINE void nvfp4_store(float * dst, const struct nvfp4_sum * s) {
+    dst[0] = hsum_float_8(_mm512_castps512_ps256(s->lo));
+    dst[1] = hsum_float_8(_mm512_extractf32x8_ps(s->lo, 1));
+    dst[2] = hsum_float_8(_mm512_castps512_ps256(s->hi));
+    dst[3] = hsum_float_8(_mm512_extractf32x8_ps(s->hi, 1));
+}
+
+NVFP4_INLINE int nvfp4_tile(int r, int nb, int rows, int cols, float * GGML_RESTRICT dst,
+        const char * GGML_RESTRICT weights, size_t bx, const char * GGML_RESTRICT acts, size_t by,
+        enum nvfp4_kernel kernel) {
+    for (; r + 4 <= rows; r += 4) {
+        struct nvfp4_sum s[8] = {0};
+        for (int i = 0; i < nb; ++i) {
+            nvfp4_block(s, weights + r*bx + i*sizeof(block_nvfp4), bx,
+                    acts + 2*i*sizeof(block_q8_0), by, cols, kernel);
+        }
+        for (int j = 0; j < cols; ++j) {
+            nvfp4_store(dst + j*rows + r, &s[j]);
+        }
+    }
+    return r;
+}
+
+static int nvfp4_eight(int nb, int rows, float * GGML_RESTRICT dst,
+        const char * GGML_RESTRICT weights, size_t bx, const char * GGML_RESTRICT acts, size_t by) {
+#if defined(NVFP4_RUNTIME_VNNI)
+    // /arch:AVX512 в MSVC не гарантирует VNNI. Проверяем поддержку один раз на поток.
+    static __declspec(thread) int supported = -1;
+    if (supported < 0) {
+        int cpu[4];
+        __cpuidex(cpu, 7, 0);
+        supported = (cpu[2] & (1 << 11)) != 0;
+    }
+    if (supported) {
+        return nvfp4_tile(0, nb, rows, 8, dst, weights, bx, acts, by, NVFP4_WIDE_VNNI);
+    }
+#endif
+    return nvfp4_tile(0, nb, rows, 8, dst, weights, bx, acts, by, NVFP4_WIDE);
+}
+
+#undef NVFP4_INLINE
+#undef NVFP4_RUNTIME_VNNI
+
+void ggml_gemm_nvfp4_q8_0(int k, int rows, int cols, float * GGML_RESTRICT dst,
+        const char * GGML_RESTRICT weights, size_t bx, const char * GGML_RESTRICT acts, size_t by) {
+    assert(k % QK_NVFP4 == 0 && cols >= 1 && (cols <= 4 || cols == 8));
+    const int nb = k / QK_NVFP4;
+    int r = 0;
+    if (cols == 1) {
+        for (; r + 8 <= rows; r += 8) {
+            struct nvfp4_sum s[2] = {0};
+            for (int i = 0; i < nb; ++i) {
+                const char * x = weights + r*bx + i*sizeof(block_nvfp4);
+                const char * y = acts + 2*i*sizeof(block_q8_0);
+                nvfp4_block(&s[0], x, bx, y, by, 1, NVFP4_NARROW);
+                nvfp4_block(&s[1], x + 4*bx, bx, y, by, 1, NVFP4_NARROW);
+            }
+            nvfp4_store(dst + r, &s[0]);
+            nvfp4_store(dst + r + 4, &s[1]);
+        }
+    }
+    if (cols == 8) {
+        r = nvfp4_eight(nb, rows, dst, weights, bx, acts, by);
+    } else {
+        r = nvfp4_tile(r, nb, rows, cols, dst, weights, bx, acts, by, NVFP4_NARROW);
+    }
+    for (; r < rows; ++r) {
+        for (int j = 0; j < cols; ++j) {
+            ggml_vec_dot_nvfp4_q8_0(k, dst + j*rows + r, 0, weights + r*bx, 0, acts + j*by, 0, 1);
+        }
+    }
+}
+#endif
+
 void ggml_vec_dot_nvfp4_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
     assert(nrc == 1);
     UNUSED(nrc);

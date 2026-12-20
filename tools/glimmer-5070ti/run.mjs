@@ -1,0 +1,549 @@
+// Локальный сервер Windows слушает только loopback.
+import { spawn, execFileSync, spawnSync } from 'node:child_process';
+import { createHash, randomUUID } from 'node:crypto';
+import { once } from 'node:events';
+import { createServer } from 'node:net';
+import { createWriteStream, existsSync } from 'node:fs';
+import { mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
+import { dirname, join, resolve } from 'node:path';
+import { isDeepStrictEqual, parseArgs } from 'node:util';
+import { pathToFileURL } from 'node:url';
+import { setTimeout as wait } from 'node:timers/promises';
+import { ensureWeights } from './weights.mjs';
+import { benchmark } from './bench.mjs';
+import { run as testPi } from './pi-test.mjs';
+import { profile, profileEnv, preset, ranking, verdict } from './profiles.mjs';
+
+const dir = import.meta.dirname;
+const build = resolve(dir, '../../build-glimmer');
+const defaultBinary = join(build, 'bin', 'llama-server.exe');
+const work = join(build, 'glimmer');
+const choice = join(work, 'selected.json');
+const host = '127.0.0.1', port = 9931;
+const origin = 'http://' + host + ':' + port;
+const usage = 'node run.mjs tune | serve [profile] [--server path/to/llama-server.exe] | stop | verify';
+const timestamp = () => new Date().toISOString().replaceAll(':', '-');
+const current = () => !stopping;
+let stopping = false;
+
+export function selectGPU(csv) {
+    const rows = csv.trim().split(/\r?\n/).map(line => line.split(',').map(s => s.trim()));
+    const row = rows.find(([uuid, name]) => /^GPU-[a-fA-F0-9-]+$/.test(uuid) &&
+        /RTX 5070 Ti\b/i.test(name) && !/Laptop/i.test(name));
+    if (!row) throw Error('Expected a desktop RTX 5070 Ti in nvidia-smi.');
+    const [uuid, name, driver, total, free] = row;
+    return { uuid, gpu: { name, driver, totalMiB: Number(total), initialFreeMiB: Number(free) } };
+}
+
+export function device() {
+    return selectGPU(execFileSync('nvidia-smi.exe',
+        ['--query-gpu=uuid,name,driver_version,memory.total,memory.free', '--format=csv,noheader,nounits'],
+        { encoding: 'utf8', windowsHide: true }));
+}
+
+// WDDM может вернуть CUDA один и тот же бюджет при заметно разной физической занятости карты.
+// Вне --fit остаются контекст CUDA, служебные буферы и признаки DFlash. Веса драфтера уже учтены.
+export function memoryBudget(devices, freeMiB, margin) {
+    const match = /CUDA0:.*RTX 5070 Ti\b.*?,\s*(\d+) MiB free\)/i.exec(devices);
+    if (!match || !Number.isSafeInteger(freeMiB) || freeMiB <= 0) throw Error('Cannot measure RTX 5070 Ti memory');
+    const cudaFreeMiB = Number(match[1]);
+    const additionalMiB = Math.max(0, cudaFreeMiB + 512 - freeMiB);
+    return { cudaFreeMiB, freeMiB, additionalMiB, fitTargetMiB: margin + additionalMiB };
+}
+
+// В mapped матрицы на CPU читаются из GGUF. Уменьшая объём на GPU, здесь действительно
+// можно уменьшить commit. Сверх --fit на Windows наблюдалось до 3,3 ГиБ.
+// Учитываем также кэш, инструменты и запуск других программ во время работы.
+export const mappedReserveMiB = 8192;
+export const mappedMinimumMiB = 6000;
+export const studioMinimumMiB = Object.freeze({ commit: 11264, ram: 8192, vram: 8192 });
+
+export function mappedBudget(budget) {
+    if (!Number.isFinite(budget?.commitFreeMiB) || !Number.isFinite(budget.ramFreeMiB)) {
+        throw Error('The mapped profile needs Windows memory counters.');
+    }
+    const target = Math.max(budget.fitTargetMiB, budget.cudaFreeMiB + mappedReserveMiB - budget.commitFreeMiB);
+    const deviceMiB = budget.cudaFreeMiB - target;
+    if (deviceMiB < mappedMinimumMiB || deviceMiB + budget.ramFreeMiB < 18500) {
+        throw Error('Insufficient memory for mapped. Wait for more free RAM, VRAM or Windows commit.');
+    }
+    return { ...budget, fitTargetMiB: target, additionalMiB: budget.additionalMiB + target - budget.fitTargetMiB };
+}
+
+// WDDM учитывает и выделение видеопамяти в общем лимите Windows. Смотрим
+// на него отдельно от физической ОЗУ. Эти значения не вычитаются из VRAM.
+export function windowsMemory() {
+    try {
+        const ps = join(process.env.SystemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+        const query = '$m = Get-CimInstance -ClassName Win32_PerfRawData_PerfOS_Memory ' +
+            '-Property CommittedBytes,CommitLimit,AvailableBytes -ErrorAction Stop; ' +
+            '[math]::Floor($m.AvailableBytes / 1MB); [math]::Floor(($m.CommitLimit - $m.CommittedBytes) / 1MB)';
+        const output = execFileSync(ps, ['-NoProfile', '-NonInteractive', '-Command', query],
+            { encoding: 'utf8', windowsHide: true, timeout: 10000, stdio: ['ignore', 'pipe', 'pipe'] });
+        const values = output.trim().split(/\s+/).map(Number);
+        if (values.length === 2 && values.every(x => Number.isSafeInteger(x) && x >= 0)) {
+            return { ramFreeMiB: values[0], commitFreeMiB: values[1] };
+        }
+    } catch { /* Счётчики Windows могут быть недоступны. */ }
+    console.warn('Windows memory counters unavailable.');
+}
+
+// Ориентир для предупреждения по замерам WDDM. Окончательную раскладку
+// строит --fit по графу. Перенос весов в ОЗУ не освобождает лимит commit.
+export function memoryWarning(budget, name) {
+    if (!Number.isFinite(budget?.commitFreeMiB) || !Number.isFinite(budget.ramFreeMiB)) return;
+    const p = profile(name);
+    if (p.studio) {
+        if (budget.commitFreeMiB < studioMinimumMiB.commit || budget.ramFreeMiB < studioMinimumMiB.ram ||
+                budget.freeMiB < studioMinimumMiB.vram) {
+            return 'Insufficient Windows memory for studio. Free MiB: RAM ' + budget.ramFreeMiB +
+                ', Windows commit ' + budget.commitFreeMiB + ', VRAM ' + budget.freeMiB + '.';
+        }
+        return;
+    }
+    const deviceMiB = Math.max(0, budget.cudaFreeMiB - budget.fitTargetMiB);
+    const commitMiB = p.mapped ? deviceMiB + mappedReserveMiB : !p.draft ? 19500 : p.ffn ? 20000 : 23500;
+    const ramMiB = Math.max(0, (p.mapped ? 21000 : commitMiB) - deviceMiB);
+    if (budget.commitFreeMiB < commitMiB || budget.ramFreeMiB < ramMiB) {
+        return 'Low Windows memory for ' + name + '. Free / estimated MiB: RAM ' +
+            budget.ramFreeMiB + ' / ' + ramMiB + ', commit ' + budget.commitFreeMiB + ' / ' + commitMiB +
+            '. Loading may fail or cause paging. Wait for other workloads to finish.';
+    }
+}
+
+// --load-mode none расходует общий лимит Windows и для CUDA_Host, и для CUDA0.
+// Суммы тензоров двух зафиксированных GGUF в МиБ, без метаданных и ленивого входа.
+// Ещё около 3 ГиБ с DFlash-2 заняли контексты, рабочие буферы и сам сервер.
+export function minimumCommitMiB(name) {
+    const p = profile(name);
+    if (p.studio) return studioMinimumMiB.commit;
+    const weightsMiB = (p.lazy ? 14226 : 15589) + (p.draft ? 1785 : 0);
+    return p.mapped ? mappedMinimumMiB + mappedReserveMiB : weightsMiB + (p.draft ? 3072 : 2048);
+}
+
+export function checkCommit(memory, name) {
+    if (!Number.isFinite(memory?.commitFreeMiB)) return;
+    const required = minimumCommitMiB(name);
+    if (memory.commitFreeMiB < required) {
+        throw Error('Insufficient Windows commit for ' + name + ' (' + memory.commitFreeMiB +
+            ' MiB free, estimated minimum ' + required + ' MiB). Wait for other workloads to finish.' +
+            (!profile(name).mapped && memory.commitFreeMiB >= mappedMinimumMiB + mappedReserveMiB
+                ? ' With enough free RAM, try the slower mapped profile.' : ''));
+    }
+}
+
+export function allocation(log) {
+    const host = /Glimmer FFN: (\d+)\/(\d+) matrices on host, projected (\d+) MiB on device, budget (\d+) MiB/.exec(log);
+    return {
+        gpuLayers: [...log.matchAll(/offloaded (\d+)\/(\d+) layers to GPU/g)]
+            .map(([, used, total]) => ({ used: Number(used), total: Number(total) })),
+        features: /DFlash target features via (device buffer|host copies)/.exec(log)?.[1] ?? null,
+        dflash2: log.includes("adding speculative implementation 'draft-dflash2'"),
+        fitWithParent: log.includes('measured draft memory with the target context'),
+        fitSkippedDraft: log.includes('failed to measure the memory of the extra model'),
+        ffn: host ? {
+            host: Number(host[1]), total: Number(host[2]), projectedMiB: Number(host[3]), budgetMiB: Number(host[4]),
+        } : null,
+        prefetchActive: log.includes('NVFP4 weight prefetch active on CUDA0'),
+        studio: /Glimmer studio: 431 mapped weights, direct reads (enabled|disabled), one memory controller/.exec(log)?.[1] ?? null,
+        mappedFFN: new Set([...log.matchAll(/tensor (blk\.\d+\.ffn_(?:gate|up|down)\.weight) .+lazy read enabled/g)].map(m => m[1])).size,
+        lazyEmbedding: log.includes('tensor token_embd.weight') && /token_embd\.weight .+lazy read enabled/.test(log),
+        modelBuffersMiB: [...log.matchAll(/(CUDA\d+|CUDA_Host|CPU(?:_Mapped)?) model buffer size =\s*([\d.]+) MiB/g)]
+            .reduce((buffers, [,type, size]) => {
+                buffers[type] = Math.round(((buffers[type] ?? 0) + Number(size)) * 100) / 100;
+                return buffers;
+            }, {}),
+    };
+}
+
+export function serverEnv(uuid, parent = process.env) {
+    const env = Object.fromEntries(Object.entries(parent).filter(([k]) =>
+        !/^(LLAMA_|GGML_|HF_TOKEN$|HUGGING_FACE_HUB_TOKEN$|PATH$)/i.test(k)));
+    const path = parent.PATH || parent.Path || '';
+    env.PATH = parent.CUDA_PATH ? [join(parent.CUDA_PATH, 'bin'), join(parent.CUDA_PATH, 'bin', 'x64'), path].join(';') : path;
+    return { ...env, CUDA_VISIBLE_DEVICES: uuid, LLAMA_CACHE: join(work, 'empty-cache'), LLAMA_DFLASH_DEV: '1' };
+}
+
+export async function checkPort(number = port) {
+    const socket = createServer();
+    try {
+        socket.listen({ host, port: number, exclusive: true });
+        await once(socket, 'listening');
+    } catch (e) {
+        throw Error('Cannot use ' + host + ':' + number + ' (' + e.code + '). Stop the other router first.');
+    } finally {
+        if (socket.listening) await new Promise(resolve => socket.close(resolve));
+    }
+}
+
+// Проверка до запуска не резервирует порт. После старта сверяем владельца
+// слушающего сокета. Локализованное название состояния TCP не используется.
+export function ownsListener(pid, table, number = port) {
+    if (!Number.isSafeInteger(pid) || pid <= 0) return false;
+    if (table === undefined) {
+        try {
+            table = execFileSync(join(process.env.SystemRoot, 'System32', 'netstat.exe'), ['-ano', '-p', 'tcp'],
+                { windowsHide: true, timeout: 5000, encoding: 'utf8', maxBuffer: 8 * 1024 * 1024 });
+        } catch { return false; }
+    }
+    return table.split(/\r?\n/).some(line => {
+        const cells = line.trim().split(/\s+/);
+        return cells[0] === 'TCP' && cells[1] === host + ':' + number &&
+            cells[2] === '0.0.0.0:0' && cells.at(-1) === String(pid);
+    });
+}
+
+async function save(path, data) {
+    const tmp = path + '.' + process.pid + '.tmp';
+    await writeFile(tmp, JSON.stringify(data, null, 2) + '\n');
+    await rename(tmp, path);
+}
+
+// Файл с одноразовым именем адресован только этому запуску. Номер процесса из файла не используется.
+export async function serviceSignal(directory, service = {}) {
+    const id = randomUUID();
+    const marker = join(directory, 'service.json');
+    const request = join(directory, 'stop-' + id);
+    await save(marker, { ...service, id });
+    return {
+        id,
+        requested: () => existsSync(request),
+        async close() {
+            if (await serviceId(directory) === id) await unlink(marker);
+            await unlink(request).catch(e => { if (e.code !== 'ENOENT') throw e; });
+        },
+    };
+}
+
+export async function serviceInfo(directory) {
+    let data;
+    try { data = await readFile(join(directory, 'service.json'), 'utf8'); }
+    catch (e) { if (e.code === 'ENOENT') return null; throw e; }
+    const info = JSON.parse(data);
+    const { id } = info;
+    if (typeof id !== 'string' || !/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(id))
+        throw Error('Invalid Glimmer service record');
+    return info;
+}
+
+async function serviceId(directory) {
+    return (await serviceInfo(directory))?.id;
+}
+
+// В списке аргументов дочернего сервера есть имя EXE, порт и пути GGUF.
+// Для сверки сохраняем только отпечаток, без путей к файлам.
+export function instanceKey(models, alias) {
+    const entry = models.data?.find(x => x.id === alias);
+    const args = entry?.status?.args;
+    if (entry?.status?.value !== 'loaded' || !Array.isArray(args) || !args.length)
+        throw Error('Cannot confirm the loaded router instance for ' + alias);
+    return createHash('sha256').update(JSON.stringify(args)).digest('hex');
+}
+
+// Роутер может пережить завершение процесса с моделью. Запрос к /models не создаёт
+// диалог и не занимает слот. Таймаут сам по себе не повод прерывать генерацию.
+export async function watchLoaded(alias, key, active, notify, get = api, pause = wait) {
+    let missed = 0, available = true, tick = 0;
+    while (active()) {
+        await pause(500);
+        if (++tick < 20 || !active()) continue;
+        tick = 0;
+        const models = await get('/models', undefined, 2500).catch(() => null);
+        if (!active()) break;
+        const status = models?.data?.find(item => item.id === alias)?.status;
+        if (status?.failed || status?.value === 'unloaded') throw Error('Glimmer model process stopped: ' + alias);
+        if (status?.value === 'loaded') {
+            if (instanceKey(models, alias) !== key) throw Error('Glimmer model instance changed: ' + alias);
+            missed = 0;
+            if (!available) notify(true);
+            available = true;
+        } else if (++missed >= 2 && available) {
+            notify(false);
+            available = false;
+        }
+    }
+}
+
+async function activeProfile(expectedId) {
+    const info = await serviceInfo(work);
+    if (!info || (expectedId && info.id !== expectedId) || !ownsListener(info.pid) ||
+        profile(info.name).alias !== 'glimmer-df' ||
+        instanceKey(await api('/models'), 'glimmer-df') !== info.key)
+        throw Error('Expected the same running Glimmer DFlash-2 service. Start it with run.mjs serve.');
+    return info;
+}
+
+export function savedProfile(data) {
+    if (typeof data?.name !== 'string' || !profile(data.name).draft) throw Error('Invalid DFlash-2 profile in selected.json. Run tune or specify a profile.');
+    if (data.settings && !isDeepStrictEqual(data.settings, profile(data.name))) {
+        console.warn('Settings changed since tuning ' + data.name + '. Using the current profile. Run tune to update the measurement.');
+    }
+    return data.name;
+}
+
+export async function stopService(directory, timeout = 45000, expectedId) {
+    const id = await serviceId(directory);
+    if (!id) throw Error('No ready Glimmer service in this build.');
+    if (expectedId && id !== expectedId) throw Error('Glimmer has restarted. The new service was left running.');
+    const request = join(directory, 'stop-' + id);
+    await writeFile(request, '', { flag: 'wx' }).catch(e => { if (e.code !== 'EEXIST') throw e; });
+    const until = Date.now() + timeout;
+    while (existsSync(request) || await serviceId(directory) === id) {
+        if (Date.now() >= until) throw Error('No shutdown confirmation. Check the original terminal.');
+        await wait(200);
+    }
+}
+
+async function api(path, body, timeout = 5000) {
+    const r = await fetch(origin + path, {
+        signal: AbortSignal.timeout(timeout), redirect: 'error',
+        ...(body ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) } : {}),
+    });
+    if (!r.ok) throw Error(path + ': HTTP ' + r.status);
+    return r.json();
+}
+
+export async function ready(alias, alive, get = api, pause = wait) {
+    const until = Date.now() + 300000;
+    while (current() && alive() && Date.now() < until) {
+        const info = await get('/models').catch(() => null);
+        const entry = info?.data?.find(row => row.id === alias);
+        if (entry?.status?.failed) throw Error('Model failed to load. See the server log for VRAM or GGUF errors.');
+        if (entry?.status?.value === 'loaded') {
+            const props = await get('/props?model=' + alias);
+            if (props.default_generation_settings?.n_ctx !== 32768 || props.total_slots !== 1 || props.model_alias !== alias)
+                throw Error('Expected one 32768-token slot for ' + alias);
+            return { model_alias: props.model_alias, model_ftype: props.model_ftype, total_slots: props.total_slots,
+                default_generation_settings: { n_ctx: props.default_generation_settings.n_ctx } };
+        }
+        await pause(500);
+    }
+    throw Error('Router exited or startup timed out. Inspect the log.');
+}
+
+export async function runServer(name, context, job) {
+    context.signal?.throwIfAborted();
+    const { alias, draft, margin, ffn, prefetch, lazy, mapped, studio } = profile(name);
+    const binary = context.binary ?? defaultBinary;
+    await checkPort();
+    const file = join(context.folder, name + '-' + timestamp());
+    const hostMemory = context.devices && windowsMemory();
+    const available = context.devices ? { ...memoryBudget(context.devices, device().gpu.initialFreeMiB, margin), ...hostMemory } : null;
+    const budget = mapped ? mappedBudget(available) : available;
+    if (budget) console.log('Memory before loading:', budget);
+    const warning = memoryWarning(budget, name);
+    if (studio && (!Number.isFinite(budget?.commitFreeMiB) || !Number.isFinite(budget.ramFreeMiB) ||
+            !Number.isFinite(budget.freeMiB) || warning)) throw Error(warning || 'Studio needs Windows memory counters.');
+    if (warning) console.warn(warning);
+    checkCommit(budget, name);
+    await writeFile(file + '.ini', preset(name, context.weights, budget?.additionalMiB));
+    const log = createWriteStream(file + '.log', { flags: 'wx' });
+    await once(log, 'open');
+    console.log('\n' + name + ' | ' + alias + ' | log ' + file + '.log');
+    if (context.signal?.aborted) {
+        log.end();
+        context.signal.throwIfAborted();
+    }
+    context.onStage?.('loading', { name });
+    const child = spawn(binary, ['--host', host, '--port', String(port),
+        '--models-preset', file + '.ini', '--models-max', '1', '--offline', '--no-ui', '--timeout', '7200',
+        '--cors-origins', origin],
+        { cwd: dirname(binary), windowsHide: true, env: profileEnv(name, context.env), stdio: ['ignore', log, log] });
+    const done = new Promise(resolve => {
+        child.once('error', e => resolve(e.message));
+        child.once('exit', (code, signal) => resolve('exit ' + (code ?? signal)));
+    });
+    const alive = () => !!child.pid && child.exitCode == null && child.signalCode == null;
+    function close() {
+        if (!alive()) return;
+        // Завершаем только запущенный здесь роутер и его дочерние процессы.
+        if (process.platform === 'win32') {
+            const r = spawnSync('taskkill.exe', ['/pid', String(child.pid), '/t', '/f'], { windowsHide: true });
+            if (r.status !== 0 && alive()) child.kill();
+        } else child.kill();
+    }
+    // Сигнал отдельного запуска не завершает вызывающую программу. Она может
+    // дождаться памяти и передать следующий запрос запуска с новым сигналом.
+    function interrupt() { stopping = true; close(); }
+    function cancel() { close(); }
+    let signal, owned = false;
+    process.on('SIGINT', interrupt);
+    process.on('SIGTERM', interrupt);
+    context.signal?.addEventListener('abort', cancel, { once: true });
+    try {
+        context.signal?.throwIfAborted();
+        if (!child.pid) throw Error(await done);
+        const props = await ready(alias, alive);
+        if (!alive()) throw Error(await done);
+        owned = ownsListener(child.pid);
+        if (!owned) throw Error('Cannot confirm the owner of the Glimmer port.');
+        const memory = allocation(await readFile(file + '.log', 'utf8'));
+        if (Boolean(draft) !== memory.dflash2) throw Error('Wrong speculative decoder. Inspect ' + file + '.log');
+        if (!/^(?:\(guessed\) )?NVFP4$/.test(props.model_ftype)) throw Error('Expected NVFP4 on ' + alias);
+        if (ffn && (!memory.ffn || memory.fitSkippedDraft || !memory.fitWithParent || memory.gpuLayers[0]?.used !== 53)) {
+            throw Error('FFN placement unavailable for ' + name + '. Check the build and VRAM. Try balanced or reserve.');
+        }
+        if (lazy && !memory.lazyEmbedding) throw Error('Lazy input embedding not enabled. Check ' + file + '.log');
+        if (mapped && (!memory.mappedFFN || memory.mappedFFN !== memory.ffn.host)) {
+            throw Error('Incomplete FFN mapping. Check ' + file + '.log');
+        }
+        if (studio && (!memory.studio || memory.mappedFFN !== 156 || memory.features !== 'device buffer' ||
+                memory.gpuLayers[0]?.used !== 53 || memory.gpuLayers[1]?.used !== 6)) {
+            throw Error('Incomplete Glimmer studio setup. Check ' + file + '.log');
+        }
+        if (draft && memory.fitSkippedDraft) console.warn('The draft was not included in --fit. Check memory usage.');
+        if (budget) memory.budget = budget;
+        memory.freeAfterLoadMiB = device().gpu.initialFreeMiB;
+        await save(file + '.placement.json', { name, props, memory });
+        console.log('Placement:', memory);
+        context.onStage?.('warming', { name });
+        // Прогрев загрузчика не охватывает DFlash-2 и очередь передачи весов.
+        const result = job ? await job(alias, { file, memory, pid: child.pid })
+            : await benchmark({ model: alias, runs: 1 }, { warmupOnly: true });
+        memory.prefetchActive = allocation(await readFile(file + '.log', 'utf8')).prefetchActive;
+        if (ffn && Boolean(prefetch) !== memory.prefetchActive) {
+            throw Error('Unexpected weight prefetch mode for ' + name + '. Check ' + file + '.log');
+        }
+        await save(file + '.placement.json', { name, props, memory, ...(!job && { warmup: result }) });
+        if (job) return { ...result, props, memory };
+        console.log('Warmup:', result, '| NVFP4 prefetch:', memory.prefetchActive);
+        if (!alive() || !ownsListener(child.pid)) throw Error('Glimmer stopped during warmup.');
+        const key = instanceKey(await api('/models'), alias);
+        signal = await serviceSignal(work, { name, pid: child.pid, key });
+        context.onStage?.('ready', { name, id: signal.id });
+        console.log('Ready: ' + origin + '  |  ' + alias + '  |  32768  |  Ctrl+C or node run.mjs stop');
+        await watchLoaded(alias, key, () => alive() && !signal.requested(), available => {
+            console.log(available ? 'Glimmer responded.' : 'Waiting for a response from the Glimmer router.');
+            context.onStage?.(available ? 'ready' : 'unavailable', { name, id: signal.id });
+        });
+        if (!alive() && current() && !context.signal?.aborted) throw Error('Server stopped: ' + await done);
+    } finally {
+        if (current() && !context.signal?.aborted && owned && alive() && ownsListener(child.pid)) {
+            await api('/models/unload?wait=1', { model: alias }, 30000).catch(() => {});
+        }
+        close();
+        await done;
+        context.signal?.removeEventListener('abort', cancel);
+        await signal?.close();
+        await new Promise(resolve => log.end(resolve));
+        process.removeListener('SIGINT', interrupt);
+        process.removeListener('SIGTERM', interrupt);
+    }
+}
+
+export async function tune(gpu, measure, checkpoint, select, active = current) {
+    const log = { started: new Date().toISOString(), gpu, trials: [] };
+    async function test(name, runs, phase) {
+        if (!active()) throw Error('Interrupted');
+        const trial = { name, phase, settings: profile(name) };
+        try { Object.assign(trial, await measure(name, runs, phase === 'confirm')); }
+        catch (e) { trial.error = e.message; console.warn(name + ': ' + e.message); }
+        log.trials.push(trial);
+        await checkpoint(log);
+        if (!active()) throw Error('Interrupted');
+        return trial;
+    }
+    await test('base', 1, 'baseline');
+    for (const name of ['balanced', 'greedy', 'short', 'split', 'cpu', 'attention', 'prefetch']) await test(name, 1, 'screen');
+    if (!ranking(log.trials).length) await test('reserve', 1, 'screen');
+    const contenders = ranking(log.trials);
+    const confirmed = [];
+    for (const candidate of contenders) {
+        const result = await test(candidate.name, 3, 'confirm');
+        if (!ranking([result]).length) continue;
+        if (result.pi === 'pass') confirmed.push(result);
+        if (confirmed.length === 2) break;
+        if (result.pi === 'unavailable') break;
+    }
+    if (confirmed.length) {
+        const [best] = ranking(confirmed);
+        log.result = { name: best.name, settings: best.settings, ...verdict(best, gpu) };
+        await checkpoint(log);
+        await select(log.result);
+        return log.result;
+    }
+    throw Error('No confirmed DFlash-2 + Pi profile. Previous selection kept. Inspect report.json and logs.');
+}
+
+export async function main([action, ...args], { signal, onStage } = {}) {
+    if (!action || action === '--help') return console.log(usage);
+    const { values, positionals: [arg, ...extra] } = parseArgs({
+        args, allowPositionals: true, options: { server: { type: 'string' } },
+    });
+    if (!['tune', 'serve', 'stop', 'verify'].includes(action) || extra.length || (action !== 'serve' && arg)) throw Error(usage);
+    if (values.server !== undefined && (!values.server || action !== 'serve' || !arg)) throw Error(usage);
+    if (values.server && (profile(arg).mapped || profile(arg).studio)) throw Error('Use ' + arg + ' with the local build only.');
+    if (action === 'stop') {
+        await stopService(work);
+        console.log('Glimmer stopped.');
+        return;
+    }
+    const binary = values.server ? resolve(values.server) : defaultBinary;
+    if (arg) profile(arg);
+    if (process.platform !== 'win32') throw Error('Use native Windows for the RTX 5070 Ti runner');
+    const { uuid, gpu } = device();
+    console.log(gpu);
+    const folder = join(work, timestamp());
+    await mkdir(folder, { recursive: true });
+    if (action === 'verify') {
+        const service = await activeProfile();
+        await ready('glimmer-df', () => true);
+        const result = await benchmark({ model: 'glimmer-df', runs: 3 },
+            { checkWindow: true, requireMetrics: true,
+                checkpoint: row => save(join(folder, 'verify-' + row.profile + '-' + row.seed + '.json'), row) });
+        await activeProfile(service.id);
+        const trial = { report: result, gpu, profile: service.name };
+        await save(join(folder, 'verify.json'), trial);
+        await testPi('glimmer-df');
+        await activeProfile(service.id);
+        trial.pi = 'pass';
+        await save(join(folder, 'verify.json'), trial);
+        console.log(folder, verdict(trial, gpu));
+        return;
+    }
+    await checkPort();
+    if (!existsSync(binary)) throw Error('Run tools\\glimmer-5070ti\\build.cmd first.');
+    const env = serverEnv(uuid);
+    await mkdir(env.LLAMA_CACHE, { recursive: true });
+    const devices = execFileSync(binary, ['--list-devices'], { cwd: dirname(binary), env, encoding: 'utf8', stdio: ['ignore','pipe','pipe'] });
+    if (!/CUDA\d+.*5070 Ti/i.test(devices)) throw Error('RTX 5070 Ti not reported by the CUDA build: ' + devices);
+    // Повторяем проверку перед каждым новым процессом, поскольку загрузка и подбор могут занять время.
+    let name = arg;
+    if (action === 'serve' && !name) {
+        name = existsSync(choice) ? savedProfile(JSON.parse(await readFile(choice, 'utf8'))) : 'prefetch';
+    }
+    checkCommit(windowsMemory(), action === 'tune' ? 'prefetch' : name);
+    signal?.throwIfAborted();
+    onStage?.('checking', { name });
+    const context = { folder, env, weights: await ensureWeights(signal), binary, devices, signal, onStage };
+    if (action === 'serve') {
+        return runServer(name, context);
+    }
+    const report = join(folder, 'report.json');
+    console.log('Tuning report: ' + report);
+    const result = await tune(gpu, (name, runs, confirm) => runServer(name, context, async alias => {
+        const phase = name + (confirm ? '-confirm' : '-screen');
+        const trial = { report: await benchmark({ model: alias, runs }, {
+            requireMetrics: true,
+            checkpoint: row => save(join(folder, phase + '-' + row.profile + '-' + row.seed + '.json'), row),
+        }) };
+        if (confirm) {
+            try { await testPi(alias); trial.pi = 'pass'; }
+            catch (e) {
+                trial.pi = /missing from PATH/i.test(e.message) ? 'unavailable' : 'failed';
+                trial.piError = e.message.slice(0, 500);
+                console.warn('Pi: ' + trial.piError);
+            }
+        }
+        return trial;
+    }), data => save(report, data), data => save(choice, { ...data, report }));
+    console.log('Saved the fastest confirmed profile that passed Pi.', result);
+    console.log('Start it with node tools/glimmer-5070ti/run.mjs serve');
+}
+
+if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.meta.url) {
+    main(process.argv.slice(2)).catch(e => {
+        console.error(e.message);
+        process.exitCode = stopping ? 130 : 1;
+    });
+}

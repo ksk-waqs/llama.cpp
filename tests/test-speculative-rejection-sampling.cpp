@@ -4,6 +4,7 @@
 #include "arg.h"
 #include "log.h"
 
+#include <algorithm>
 #include <clocale>
 #include <cmath>
 #include <cstdlib>
@@ -31,6 +32,7 @@ static int test_speculative_rejection_sampling(common_params & params, int n_tri
     // Process the prompt with the target model to get its true distribution for
     // the position right after the prompt.
     common_batch batch = common_batch_get_one(ctx_tgt, prompt);
+    batch.tokens.front().output = true;
     if (llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) {
         LOG_ERR("failed to decode the test prompt\n");
         return 1;
@@ -158,6 +160,40 @@ static int test_speculative_rejection_sampling(common_params & params, int n_tri
     }
 
     if (!ok) {
+        return 1;
+    }
+
+    // Фиксируем две вырожденные вероятности P = Q = 1. В обычном блоке должен
+    // появиться дополнительный токен. После EOG нельзя принимать остаток блока.
+    const llama_token eog = llama_vocab_eos(vocab);
+    if (eog == LLAMA_TOKEN_NULL || !llama_vocab_is_eog(vocab, eog)) {
+        LOG_ERR("test requires an EOS token\n");
+        return 1;
+    }
+    const llama_token x = prompt.front();
+    float * stop = llama_get_logits_ith(ctx_tgt, 0);
+    float * next = llama_get_logits_ith(ctx_tgt, -1);
+    std::fill_n(stop, n_vocab, -INFINITY);
+    std::fill_n(next, n_vocab, -INFINITY);
+    stop[eog] = 0;
+    next[x] = 0;
+
+    auto verify = [&](llama_token first, llama_token second, const llama_tokens & expected) {
+        const llama_tokens block = { first, second };
+        const std::vector<int> idxs = { first == eog ? 0 : -1, second == eog ? 0 : -1, -1 };
+        const std::vector<std::vector<llama_token_data>> prob = {
+            {{block[0], 0, 1}}, {{block[1], 0, 1}},
+        };
+        common_sampler_reset(smpl_verify.get());
+        const auto out = common_sampler_sample_and_accept_n_rejection(
+            smpl_verify.get(), ctx_tgt, idxs, block, prob, false);
+        if (out != expected) {
+            LOG_ERR("block [%d, %d]: expected %zu tokens, got %zu\n", block[0], block[1], expected.size(), out.size());
+            return false;
+        }
+        return true;
+    };
+    if (!verify(x, x, { x, x, x }) || !verify(eog, x, { eog }) || !verify(x, eog, { x, eog })) {
         return 1;
     }
 

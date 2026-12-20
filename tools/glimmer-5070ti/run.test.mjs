@@ -1,0 +1,442 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { pathToFileURL } from 'node:url';
+import { createServer } from 'node:net';
+import { allocation, checkCommit, checkPort, instanceKey, mappedBudget, memoryBudget, memoryWarning, ownsListener, ready, savedProfile, selectGPU, serverEnv, serviceSignal, stopService, tune, watchLoaded } from './run.mjs';
+import { profile, profileEnv, profiles, preset, ranking, verdict } from './profiles.mjs';
+import { accountPath, configure } from './pi.mjs';
+
+const gpu = { name: 'NVIDIA GeForce RTX 5070 Ti' };
+test('Pi account directory matches the client for absolute paths and home aliases', () => {
+    const home = tmpdir();
+    const dir = join(home, 'custom agent');
+    assert.equal(accountPath('', home), join(home, '.pi', 'agent'));
+    assert.equal(accountPath('~', home), home);
+    assert.equal(accountPath('~/custom agent', home), dir);
+    assert.equal(accountPath(pathToFileURL(dir).href), dir);
+    assert.equal(accountPath(dir), dir);
+    if (process.platform === 'win32') {
+        assert.equal(accountPath('~\\custom agent', home), dir);
+        assert.equal(accountPath('/d/pi'), 'D:\\pi');
+    }
+    assert.throws(() => accountPath('relative'), /absolute/);
+});
+const paths = { model: 'C:\\Test Models\\NVFP4.gguf', draft: 'C:\\Models\\dflash.gguf' };
+
+test('повреждённый профиль и base в файле подбора не заменяются другим профилем', () => {
+    assert.equal(savedProfile({ name: 'prefetch' }), 'prefetch');
+    for (const data of [null, {}, { name: null }, { name: 'base' }, { name: '__proto__' }]) {
+        assert.throws(() => savedProfile(data));
+    }
+});
+
+test('изменение настроек предупреждает о том, что сохранённая скорость может отличаться', t => {
+    const warnings = t.mock.method(console, 'warn', () => {});
+    const settings = profile('prefetch');
+    const data = { name: 'prefetch', settings };
+    assert.equal(savedProfile(data), 'prefetch');
+    assert.equal(warnings.mock.callCount(), 0);
+    settings.micro = 64;
+    assert.equal(savedProfile(data), 'prefetch');
+    assert.equal(warnings.mock.callCount(), 1);
+    assert.equal(profile('prefetch').micro, 512);
+});
+
+test('отпечаток при проверке зависит от EXE и порта, пути в нём не сохраняются', () => {
+    const model = 'glimmer-df';
+    const models = (exe, port, value = 'loaded') => ({
+        data: [{ id: model, status: { value, args: [exe, '--port', port] } }],
+    });
+    const key = instanceKey(models('private', '1234'), model);
+    assert.match(key, /^[0-9a-f]{64}$/);
+    assert.notEqual(key, instanceKey(models('control', '1234'), model));
+    assert.notEqual(key, instanceKey(models('private', '3210'), model));
+    assert.throws(() => instanceKey(models('private', '1234', 'loading'), model));
+    assert.throws(() => instanceKey(models('private', '1234'), 'glimmer-base'));
+});
+
+test('потеря процесса модели видна и у работающего роутера, статусы при остановке не мешают выходу', async () => {
+    const alias = 'glimmer-df';
+    const info = status => ({ data: [{ id: alias, status }] });
+    const loaded = info({ value: 'loaded', args: ['glimmer', '9931'] });
+    const key = instanceKey(loaded, alias);
+    for (const state of [info({ failed: true }), info({ value: 'unloaded' }), info({ value: 'loaded', args: ['other'] })]) {
+        await assert.rejects(watchLoaded(alias, key, () => true, assert.fail, async () => state, async () => {}),
+            /process stopped|instance changed/);
+    }
+    let live = true;
+    await watchLoaded(alias, key, () => live, assert.fail, async () => {
+        live = false;
+        return info({ failed: true });
+    }, async () => {});
+});
+
+test('пропуск ответа и восстановление не прерывают диалог, опрос не занимает слот', async () => {
+    const alias = 'glimmer-df';
+    const ok = { data: [{ id: alias, status: { value: 'loaded', args: ['glimmer'] } }] };
+    const sequence = [null, ok, null, null, null, ok, ok];
+    const states = [];
+    let ticks = 0;
+    await watchLoaded(alias, instanceKey(ok, alias), () => ticks < 141, value => states.push(value),
+        async (path, body) => {
+            assert.equal(path, '/models');
+            assert.equal(body, undefined);
+            const response = sequence.shift();
+            if (!response) throw Error('timeout');
+            return response;
+        }, async ms => { assert.equal(ms, 500); ticks++; });
+    assert.deepEqual(states, [false, true]);
+    assert.equal(sequence.length, 0);
+});
+
+test('a local connection to a different server is not proof of port ownership', async t => {
+    const table = ' TCP    127.0.0.1:9931   0.0.0.0:0     LISTENING  123\n' +
+        ' TCP 127.0.0.1:9931 127.0.0.1:45332 ESTABLISHED  345\n' +
+        ' TCP 0.0.0.0:9931 0.0.0.0:0 LISTENING 678\n';
+    assert(ownsListener(123, table));
+    assert(!ownsListener(345, table));
+    assert(!ownsListener(678, table));
+    assert(!ownsListener(12, table));
+    assert(!ownsListener(undefined, table));
+    if (process.platform !== 'win32') return;
+    const server = createServer();
+    t.after(() => server.close());
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+    assert(ownsListener(process.pid, undefined, server.address().port));
+});
+
+test('stop signals only this instance and waits for the router to exit', async t => {
+    const path = await mkdtemp(join(tmpdir(), 'glimmer stop-'));
+    t.after(() => rm(path, {recursive: true, force: true}));
+    await assert.rejects(stopService(path), /No ready/);
+    const previous = await serviceSignal(path);
+    const current = await serviceSignal(path);
+    await assert.rejects(stopService(path, 100, previous.id), /restarted/);
+    assert(!current.requested());
+    await previous.close();
+    let ack = false;
+    const stopping = stopService(path, 5000).then(() => { ack = true; });
+    for (let i = 0; i < 100 && !current.requested(); ++i) await new Promise(r => setTimeout(r, 10));
+    assert(current.requested());
+    assert(!previous.requested() && !ack);
+    await current.close();
+    await stopping;
+    assert(ack && !current.requested());
+    await writeFile(join(path, 'service.json'), JSON.stringify({id: '../another'}));
+    await assert.rejects(stopService(path), /Invalid Glimmer/);
+});
+const result = (name, runs, tps, pi = 'pass') => ({
+    settings: profile(name),
+    report: { model: profile(name).alias, runs, seed:101, context: 32768, profiles: {
+        long: { samples: Array.from({length:runs}, (_, i) => {
+            const after = { outputTokens:512, proposed:207 * profile(name).draft, accepted:304, rounds:207 };
+            const before = { outputTokens:0, proposed:0, accepted:0, rounds:0 };
+            return { inputTokens:32000, cachedTokens:0, seed:101 + i, decodeTps:tps,
+                ...after, metrics:{ before, after } };
+        }), median: { decodeTps:tps, elapsedMs:20000 } },
+    } }, pi,
+});
+
+test('selects only the desktop version and isolates the server environment', () => {
+    const { uuid, gpu: info } = selectGPU('GPU-012, RTX 5070 Ti Laptop GPU, 1, 12288, 12000\nGPU-abc, NVIDIA GeForce RTX 5070 Ti, 2, 16303, 14950');
+    assert.equal(uuid, 'GPU-abc');
+    assert.equal(info.initialFreeMiB, 14950);
+    assert.throws(() => selectGPU('GPU-012, RTX 5070 Ti Laptop GPU, 1, 12288, 12000'));
+    const env = serverEnv(uuid, { Path:'win', LLAMA_ARG_CTX_SIZE:'512', HF_TOKEN:'secret', GGML_CUDA_DISABLE_GRAPHS:'1' });
+    assert.equal(env.CUDA_VISIBLE_DEVICES, uuid);
+    assert.equal(env.PATH, 'win');
+    assert.equal(env.HF_TOKEN, undefined);
+    assert.equal(env.LLAMA_ARG_CTX_SIZE, undefined);
+    assert.equal(env.GGML_CUDA_DISABLE_GRAPHS, undefined);
+});
+
+test('WDDM adjusts the reserve using physical usage, with no second copy of the draft', () => {
+    const list = 'Available devices:\r\n  CUDA0: NVIDIA GeForce RTX 5070 Ti (16275 MiB, 15037 MiB free)\r\n';
+    assert.equal(memoryBudget(list, 15600, 384).fitTargetMiB, 384);
+    const busy = memoryBudget(list, 13549, 384);
+    assert.equal(busy.additionalMiB, 2000);
+    assert.equal(busy.fitTargetMiB, 2384);
+    assert.match(preset('balanced', paths, busy.additionalMiB), /fit-target = 2384\n/);
+    assert.throws(() => memoryBudget(list, NaN, 384));
+    assert.throws(() => memoryBudget('CPU', 1024, 384));
+    assert.throws(() => preset('balanced', paths, -1));
+});
+
+test('независимые предупреждения о нехватке физической ОЗУ и лимита выделения Windows', () => {
+    const ok = { cudaFreeMiB: 15037, fitTargetMiB: 2830, ramFreeMiB: 15000, commitFreeMiB: 26000 };
+    assert.equal(memoryWarning(null, 'prefetch'), undefined);
+    assert.equal(memoryWarning({ cudaFreeMiB: 15037 }, 'prefetch'), undefined);
+    for (const name of ['prefetch', 'reserve', 'base']) {
+        assert.equal(memoryWarning(ok, name), undefined);
+        assert.match(memoryWarning({ ...ok, commitFreeMiB: 5500 }, name), /commit 5500/);
+        assert.match(memoryWarning({ ...ok, ramFreeMiB: 2048 }, name), /RAM 2048/);
+    }
+    assert.match(memoryWarning({ ...ok, fitTargetMiB: 10000 }, 'reserve'), /RAM 15000/);
+});
+
+test('защита от исчерпания общего лимита работает и при свободной видеокарте', () => {
+    for (const [name, need] of [['base', 17637], ['prefetch', 19083], ['attention', 19083],
+            ['balanced', 20446], ['reserve', 20446], ['mapped', 14192], ['studio', 11264]]) {
+        const stats = { cudaFreeMiB: 15037, ramFreeMiB: 15000, commitFreeMiB: need - 1 };
+        assert.throws(() => checkCommit(stats, name), new RegExp('Windows commit for ' + name + '.*' + need + ' MiB'));
+        assert.doesNotThrow(() => checkCommit({ ...stats, commitFreeMiB: need }, name));
+        assert.doesNotThrow(() => checkCommit(undefined, name));
+        assert.doesNotThrow(() => checkCommit({ ramFreeMiB: 15000 }, name));
+    }
+});
+
+test('чтение из GGUF ограничивает VRAM и по свободному лимиту Windows, и по реальной занятости карты', () => {
+    const list = 'CUDA0: NVIDIA GeForce RTX 5070 Ti (16275 MiB, 15037 MiB free)';
+    const available = { ...memoryBudget(list, 12000, 512), ramFreeMiB: 15300, commitFreeMiB: 14792 };
+    const limited = mappedBudget(available);
+    assert.equal(limited.cudaFreeMiB - limited.fitTargetMiB, 6600);
+    assert.equal(limited.fitTargetMiB, limited.additionalMiB + 512);
+    const enough = { ...available, commitFreeMiB: 24000 };
+    assert.deepEqual(mappedBudget(enough), enough);
+    assert.equal(memoryWarning(limited, 'mapped'), undefined);
+    assert.throws(() => mappedBudget({ ...available, commitFreeMiB: 14191 }), /Insufficient/);
+    const busy = mappedBudget({ ...available, ramFreeMiB: 12709, commitFreeMiB: 18704 });
+    assert.equal(busy.cudaFreeMiB - busy.fitTargetMiB, 10512);
+    assert.throws(() => mappedBudget({ ...available, ramFreeMiB: 5000 }), /Insufficient/);
+    assert.throws(() => mappedBudget({ ...available, fitTargetMiB: 11500 }), /Insufficient/);
+    assert.throws(() => mappedBudget({}), /counters/);
+    const ini = preset('mapped', paths, limited.additionalMiB);
+    assert.match(ini, /fit-target = 8437\n/);
+    assert.match(ini, /threads-batch = 12\n/);
+    const clean = serverEnv('GPU-abc', { LLAMA_GLIMMER_MAP_FFN: '1' });
+    const env = profileEnv('mapped', clean);
+    assert.equal(env.GGML_OP_OFFLOAD_MIN_BATCH, '32');
+    assert.equal(env.LLAMA_GLIMMER_MAP_FFN, '1');
+    assert.equal(env.LLAMA_GLIMMER_PREFETCH, undefined);
+    assert.equal(profileEnv('prefetch', clean).LLAMA_GLIMMER_MAP_FFN, undefined);
+    const line = 'tensor blk.10.ffn_gate.weight (size = 71 MiB) lazy read enabled\n';
+    assert.equal(allocation(line + line + line.replace('gate', 'up')).mappedFFN, 2);
+});
+
+test('ускоренный профиль не меняет остальные запуски и параметры основной модели', () => {
+    const clean = serverEnv('GPU-abc', {
+        Path: 'win', LLAMA_GLIMMER_FIT_FFN: '1', LLAMA_GLIMMER_PREFETCH: '1', GGML_OP_OFFLOAD_MIN_BATCH: '1',
+    });
+    const env = profileEnv('prefetch', clean);
+    assert.equal(env.LLAMA_GLIMMER_FIT_FFN, '1');
+    assert.equal(env.GGML_OP_OFFLOAD_MIN_BATCH, '4');
+    assert.equal(env.LLAMA_GLIMMER_PREFETCH, '1');
+    assert.equal(profileEnv('attention', clean).LLAMA_GLIMMER_PREFETCH, undefined);
+    for (const name of ['balanced', 'reserve', 'base']) {
+        const other = profileEnv(name, clean);
+        assert.equal(other.LLAMA_GLIMMER_FIT_FFN, undefined);
+        assert.equal(other.LLAMA_GLIMMER_PREFETCH, undefined);
+        assert.equal(other.GGML_OP_OFFLOAD_MIN_BATCH, undefined);
+    }
+    const ini = preset('prefetch', paths);
+    for (const key of ['lazy-mode = on', 'load-mode = none', 'fit = on', 'ubatch-size = 512', 'spec-draft-n-ubatch = 128',
+        'spec-draft-n-max = 7', 'spec-draft-sampling = probabilistic', 'reasoning-effort = high', 'min-p = 0.0',
+        'cache-type-k = q8_0', 'cache-type-v = q8_0', 'spec-draft-type-k = q8_0', 'spec-draft-type-v = q8_0']) {
+        assert.ok(ini.split('\n').includes(key), key);
+    }
+});
+
+test('отдельно учитываются число матриц в RAM и срабатывание опережающей загрузки', () => {
+    const initial = 'Glimmer FFN: 57/156 matrices on host, projected 12584 MiB on device, budget 12600 MiB\n' +
+        'tensor token_embd.weight (size = 1362 MiB) lazy read enabled\n';
+    const log = allocation(initial);
+    assert.deepEqual(log.ffn, { host:57, total:156, projectedMiB:12584, budgetMiB:12600 });
+    assert.equal(log.lazyEmbedding, true);
+    assert.equal(log.prefetchActive, false);
+    assert.equal(allocation(initial + 'NVFP4 weight prefetch active on CUDA0').prefetchActive, true);
+    assert.equal(allocation('Glimmer FFN placement unavailable').ffn, null);
+});
+
+test('совместный режим сохраняет профиль модели и выделяет память для других программ', () => {
+    const budget = { commitFreeMiB: 11264, ramFreeMiB: 8192, freeMiB: 8192 };
+    assert.equal(memoryWarning(budget, 'studio'), undefined);
+    for (const [key, n] of Object.entries(budget)) {
+        assert.match(memoryWarning({ ...budget, [key]: n - 1 }, 'studio'), /Insufficient Windows memory/);
+    }
+    const clean = serverEnv('GPU-0', { LLAMA_GLIMMER_STUDIO:'1', LLAMA_GLIMMER_PREFETCH:'1' });
+    assert.equal(clean.LLAMA_GLIMMER_STUDIO, undefined);
+    const env = profileEnv('studio', clean);
+    assert.equal(env.LLAMA_GLIMMER_STUDIO, '1');
+    assert.equal(env.LLAMA_GLIMMER_MAP_FFN, '1');
+    assert.equal(env.LLAMA_GLIMMER_FIT_FFN, undefined);
+    assert.equal(env.LLAMA_GLIMMER_PREFETCH, undefined);
+    assert.equal(env.GGML_OP_OFFLOAD_MIN_BATCH, '1');
+    const ini = preset('studio', paths);
+    for (const line of ['n-gpu-layers = 53', 'spec-draft-ngl = all', 'threads = 6', 'threads-batch = 6',
+            'poll = 0', 'poll-batch = 0', 'cache-ram = 0', 'ctx-checkpoints = 4', 'no-warmup = true',
+            'lazy-mode = on', 'ubatch-size = 512', 'spec-draft-n-ubatch = 128']) {
+        assert.ok(ini.split('\n').includes(line));
+    }
+    const targets = profile('studio');
+    assert.ok(ini.includes('override-tensor = ' + targets.tensors + '\n'));
+    assert.ok(ini.includes('override-tensor-draft = ' + targets.draftTensors + '\n'));
+    for (const mode of ['enabled', 'disabled']) {
+        const log = 'Glimmer studio: 431 mapped weights, direct reads ' + mode + ', one memory controller';
+        assert.equal(allocation(log).studio, mode);
+        assert.equal(allocation(log.replace('431', '430')).studio, null);
+    }
+});
+
+test('all candidates use 32K, the same GGUF and sampling; only baseline disables DFlash-2', () => {
+    for (const name in profiles) {
+        const ini = preset(name, paths);
+        for (const v of ['model = C:/Test Models/NVFP4.gguf', 'ctx-size = 32768','parallel = 1',
+            name === 'studio' ? 'fit = off' : 'fit = on',
+            'temp = 1.0','top-p = 0.95','top-k = 64','min-p = 0.0','flash-attn = on','jinja = true',
+            'reasoning-effort = high','cache-type-k = q8_0','cache-type-v = q8_0','cache-prompt = true',
+            name === 'studio' ? 'load-mode = mmap' : 'load-mode = none','no-mmproj = true',
+            'verbosity = 4','cors-origins = http://127.0.0.1:9931'])
+            assert.ok(ini.split('\n').includes(v));
+        if (name !== 'studio') assert.doesNotMatch(ini, /^(?:n-)?gpu-layers =/m);
+        if (name !== 'base') {
+            assert.match(ini, /\[glimmer-df\]/);
+            assert.match(ini, /spec-type = draft-dflash2/);
+            assert.match(ini, /spec-draft-type-k = q8_0/);
+            assert.match(ini, /spec-draft-type-v = q8_0/);
+            assert.match(ini, /spec-draft-model = C:\/Models\/dflash.gguf/);
+        } else assert.doesNotMatch(ini, /spec-draft/);
+    }
+    assert.throws(() => preset('toString', paths));
+    assert.throws(() => preset('cpu', { ...paths, draft:'x\n[other]' }));
+});
+
+test('refuses to use an existing server port', async t => {
+    const other = createServer();
+    await new Promise(r => other.listen(0,'127.0.0.1',r));
+    t.after(() => other.close());
+    await assert.rejects(checkPort(other.address().port), /Cannot use/);
+    assert.ok(other.listening);
+});
+
+test('waits for the exact alias, 32K and loaded status', async () => {
+    let n = 0;
+    const get = async path => path === '/models'
+        ? { data:[{ id:'glimmer-df', status: { value:++n < 2 ? 'loading' : 'loaded' } }] }
+        : { default_generation_settings:{ n_ctx:32768 }, total_slots:1, model_alias:'glimmer-df' };
+    await ready('glimmer-df', () => true, get, async () => {});
+    assert.equal(n, 2);
+    await assert.rejects(ready('glimmer-df', () => true, async () =>
+        ({data:[{id:'glimmer-df',status:{failed:true}}]})), /failed to load/);
+    await assert.rejects(ready('glimmer-df', () => true, async path => path === '/models' ? get(path) : {}), /32768/);
+});
+
+test('fast baseline and bad drafts are excluded; a one-shot does not establish 100', () => {
+    const fast = result('balanced', 3, 105);
+    assert.equal(verdict(fast, gpu).speedGoal, true);
+    assert.equal(verdict(result('short', 3, 99.99), gpu).speedGoal, false);
+    assert.equal(verdict(fast, { name:'RTX 5090' }).speedGoal, false);
+    assert.throws(() => verdict(result('short',1,140), gpu));
+    fast.report.profiles.long.samples[0].accepted = 0;
+    assert.deepEqual(ranking([fast, result('base',3,200),{error:'OOM'}]), []);
+});
+
+test('результат выше порога требует полной серии, правильных раундов и совпадения метрик', () => {
+    for (const mutate of [
+        p => p.samples.pop(),
+        p => p.samples[0].seed++,
+        p => p.samples[0].metrics = null,
+        p => p.samples[0].metrics.before.rounds++,
+        p => p.median.decodeTps = 200,
+        p => p.samples[0].metrics.after.rounds = p.samples[0].rounds = 205,
+        p => p.samples[0].metrics.after.proposed = p.samples[0].proposed = 1449 + 1,
+        p => p.samples[0].metrics.after.proposed = p.samples[0].proposed = 1449 - 22,
+    ]) {
+        const trial = result('prefetch', 3, 103);
+        mutate(trial.report.profiles.long);
+        assert.throws(() => verdict(trial, gpu), /confirmation/);
+    }
+    const trial = result('prefetch', 3, 103);
+    trial.profile = 'prefetch';
+    delete trial.settings;
+    assert.equal(verdict(trial, gpu).speedGoal, true);
+});
+
+test('tuning recovers after OOM and a tool failure, keeps slower valid result', async () => {
+    const logs = [];
+    let saved;
+    const scores = { base:300, balanced:180, greedy:88, short:65, split:130, cpu:50 };
+    const chosen = await tune(gpu, async (name,runs) => {
+        if (name === 'balanced') throw Error('mock OOM');
+        return result(name,runs,scores[name],name === 'split' ? 'failed' : 'pass');
+    }, log => logs.push(structuredClone(log)), x => { saved = x; });
+    assert.equal(chosen.name,'greedy');
+    assert.equal(chosen.speedGoal,false);
+    assert.deepEqual(saved,chosen);
+    assert.equal(logs.at(-1).trials.at(-1).report.runs,3);
+});
+
+test('emergency margin runs only if needed; no selection when all Pi tests fail', async () => {
+    const used = [];
+    await assert.rejects(tune(gpu, async (name,runs) => {
+        used.push(name);
+        return result(name,runs,name === 'reserve' ? 120 : 0, 'failed');
+    }, () => {}, () => assert.fail()), /Previous selection kept/);
+    assert.equal(used.at(-1),'reserve');
+});
+
+test('Pi setup preserves other providers and is idempotent; reject conflicts', async t => {
+    const root = await mkdtemp(join(tmpdir(), 'glimmer-config-'));
+    t.after(() => rm(root, {recursive:true,force:true}));
+    const file = join(root, 'models.json');
+    await writeFile(file, JSON.stringify({providers:{original:{api:'original'}}}));
+    await configure(root, join(root, 'backups'));
+    const first = await readFile(file,'utf8');
+    await configure(root, join(root, 'backups'));
+    assert.equal(first, await readFile(file,'utf8'));
+    const data = JSON.parse(first);
+    assert.equal(data.providers.original.api, 'original');
+    assert.equal(data.providers['glimmer-local'].models[0].contextWindow,32768);
+    const settings = JSON.parse(await readFile(join(root,'settings.json')));
+    assert.equal(settings.compaction.modelOverrides['glimmer-local/glimmer-df'].reserveTokens,8192);
+    await writeFile(file,'{"providers":{"glimmer-local":{}}}');
+    await assert.rejects(configure(root), /unchanged/);
+});
+
+test('Pi settings lock leaves an existing account intact and releases only our own lock', async t => {
+    const root = await mkdtemp(join(tmpdir(), 'glimmer locked-'));
+    t.after(() => rm(root, { recursive: true, force: true }));
+    const initial = '{"providers":{"keep":{}}}\n';
+    await writeFile(join(root, 'models.json'), initial);
+    await writeFile(join(root, 'settings.json'), '{}');
+    await mkdir(join(root, 'settings.json.lock'));
+    await assert.rejects(configure(root), { code: 'EEXIST' });
+    assert.equal(await readFile(join(root, 'models.json'), 'utf8'), initial);
+    assert.equal(await readFile(join(root, 'settings.json'), 'utf8'), '{}');
+    assert.deepEqual((await readdir(root)).sort(), ['models.json', 'settings.json', 'settings.json.lock']);
+});
+
+test('Pi setup validates both files before writing or making backups', async t => {
+    const root = await mkdtemp(join(tmpdir(), 'glimmer incomplete-'));
+    t.after(() => rm(root, { recursive: true, force: true }));
+    await writeFile(join(root, 'settings.json'), '{ bad json');
+    await assert.rejects(configure(root), /Cannot parse settings.json/);
+    assert.deepEqual(await readdir(root), ['settings.json']);
+});
+
+test('retain placement diagnostics without logging prompt text or filenames', () => {
+    const r = allocation('DFlash target features via device buffer\noffloaded 48/53 layers to GPU\n' +
+        'measured draft memory with the target context\noffloaded 5/5 layers to GPU\nprivate');
+    assert.deepEqual(r.gpuLayers, [{used:48,total:53},{used:5,total:5}]);
+    assert.equal(r.features, 'device buffer');
+    assert.equal(r.fitWithParent, true);
+    assert.equal(r.dflash2, false);
+    assert.equal(allocation("adding speculative implementation 'draft-dflash2'").dflash2, true);
+    assert.equal(r.fitSkippedDraft, false);
+    assert.ok(!JSON.stringify(r).includes('private'));
+});
+
+test('compare confirmed medians of the two leading profiles', async () => {
+    const confirmed = [];
+    const choice = await tune(gpu, async (name, runs, confirm) => {
+        if (confirm) confirmed.push(name);
+        const scores = { balanced: confirm ? 59 : 67, greedy: 62, short: 55, split: 45, cpu: 40 };
+        return result(name, runs, scores[name] ?? 1);
+    }, () => {}, () => {});
+    assert.deepEqual(confirmed, ['balanced', 'greedy']);
+    assert.equal(choice.name, 'greedy');
+    assert.deepEqual(choice.settings, profile('greedy'));
+    assert.equal(choice.decodeTps, 62);
+});

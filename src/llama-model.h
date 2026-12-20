@@ -1010,6 +1010,10 @@ struct llama_model {
     };
     std::vector<mapping> get_mappings() const;
 
+#ifdef _WIN32
+    std::shared_ptr<struct llama_glimmer_file> glimmer_file;
+#endif
+
     // for quantize-stats only
     std::vector<std::pair<std::string, struct ggml_tensor *>> tensors_by_name;
 

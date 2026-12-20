@@ -1279,6 +1279,28 @@ static void ggml_compute_forward_mul_mat_one_chunk(
                         ? (i11 + i12 * ne11 + i13 * ne12 * ne11) * row_size
                         : (i11 * nb11 + i12 * nb12 + i13 * nb13));
                 char * dst_col = (char *) dst->data + (i1 * nb1 + i2 * nb2 + i3 * nb3);
+                const int64_t n = MIN(iir0 + blck_0_split, ir0_end_split) - iir0;
+
+#if defined(GGML_CPU_NVFP4_AVX512)
+                if (type == GGML_TYPE_NVFP4 && vec_dot_type == GGML_TYPE_Q8_0 && !params->use_ref &&
+                    num_rows_per_vec_dot == 1 && n >= 4) {
+                    // Одна группа столбцов помещается в текущей плитке и в одной матрице.
+                    const int64_t left = MIN(ne11 - i11, MIN(iir1 + blck_1, ir1_end) - ir1);
+                    const int cols = left >= 8 ? 8 : MIN(4, left);
+                    float tile[8*16];
+                    ggml_gemm_nvfp4_q8_0(ne00, n, cols, tile, src0_row + iir0*nb01, nb01, src1_col, src1_col_stride);
+                    for (int c = 0; c < cols; ++c) {
+                        char * out = dst_col + c*nb1 + iir0*nb0;
+                        if (dst->type == GGML_TYPE_F32) {
+                            memcpy(out, tile + c*n, n*sizeof(float));
+                        } else {
+                            from_float_dst(tile + c*n, out, n);
+                        }
+                    }
+                    ir1 += cols - 1;
+                    continue;
+                }
+#endif
 
                 //for (int64_t ir0 = iir0; ir0 < iir0 + blck_0 && ir0 < ir0_end; ++ir0) {
                 //    vec_dot(ne00, &dst_col[ir0], src0_row + ir0*nb01, src1_col);
@@ -1288,7 +1310,6 @@ static void ggml_compute_forward_mul_mat_one_chunk(
                     vec_dot(ne00, &tmp[(ir0 - iir0) * num_rows_per_vec_dot], (num_rows_per_vec_dot > 1 ? 16 : 0), src0_row + ir0 * nb01, (num_rows_per_vec_dot > 1 ? nb01 * nr0_split : 0), src1_col, (num_rows_per_vec_dot > 1 ? src1_col_stride : 0), num_rows_per_vec_dot);
                 }
 
-                const int64_t n = MIN(iir0 + blck_0_split, ir0_end_split) - iir0;
                 if (dst->type == GGML_TYPE_F32) {
                     float * dst0 = (float *) dst_col + iir0;
                     ggml_deinterleave_f32(dst0, dst0 + nr0_split, tmp, n, nb1 / nb0, num_rows_per_vec_dot);

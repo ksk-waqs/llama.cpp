@@ -45,6 +45,10 @@ set(LLAMA_CORE_SOURCES
     unicode.cpp
 )
 
+if (WIN32)
+    list(APPEND LLAMA_CORE_SOURCES llama-glimmer-studio.cpp)
+endif()
+
 add_library(llama
             ../include/llama.h
             ${LLAMA_CORE_SOURCES}

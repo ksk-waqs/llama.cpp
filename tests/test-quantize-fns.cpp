@@ -133,6 +133,75 @@ static float dot_product_error(const ggml_type_traits_cpu * qfns_cpu, ggml_type 
     return std::max({err(result[0], ref00), err(result[1], ref10), err(result[bs], ref01), err(result[bs + 1], ref11)});
 }
 
+static int test_nvfp4_mul_mat(bool verbose) {
+    if (!ggml_cpu_has_avx512()) {
+        return 0;
+    }
+
+    int num_failed = 0;
+    // Одно полное значение K из Glimmer, минимальный блок и нецелые плитки.
+    // F32 и BF16 проходят через преобразование в рабочий буфер Q8_0.
+    struct shape {
+        int k, m, threads;
+        ggml_type input;
+    };
+    const shape cases[] = {
+        {  320, 13, 1, GGML_TYPE_Q8_0 },
+        {  320, 19, 1, GGML_TYPE_Q8_0 },
+        {   64, 13, 2, GGML_TYPE_F32  },
+        { 6656, 31, 2, GGML_TYPE_F32  },
+        { 6656, 13, 2, GGML_TYPE_BF16 },
+    };
+    for (const auto & c : cases) {
+        const int k = c.k, m = c.m;
+        for (ggml_type out : {GGML_TYPE_F32, GGML_TYPE_BF16}) {
+            for (int n : {1, 2, 3, 4, 7, 8, 9, 11, 12, 15, 16, 17, 24, 64, 128}) {
+                if (k > 320 && n > 17) {
+                    continue;
+                }
+                ggml_context * ctx = ggml_init({2*1024*1024, nullptr, false});
+                ggml_set_compute_type(ctx, out);
+
+                // Пропускаем блок в конце строки и строку между матрицами. Переход через границу изменит результат.
+                ggml_tensor * a = ggml_new_tensor_3d(ctx, GGML_TYPE_NVFP4, k, m, m == 13 ? 2 : 1);
+                ggml_tensor * base = ggml_new_tensor_3d(ctx, c.input, k + 32, n + 1, 2);
+                ggml_tensor * b = ggml_view_3d(ctx, base, k, n, 2, base->nb[1], base->nb[2], 0);
+                for (ggml_tensor * t : {a, base}) {
+                    std::vector<float> data(ggml_nelements(t));
+                    generate_data(t == a ? 0.0f : 0.5f, data.size(), data.data());
+                    for (size_t i = 0; i < data.size(); ++i) {
+                        data[i] *= float(1 + (i/16)%19);
+                    }
+                    ggml_get_type_traits_cpu(t->type)->from_float(data.data(), t->data, data.size());
+                }
+
+                ggml_tensor * scale = ggml_new_f32(ctx, k == 320 ? 0.75f : 1.0f);
+                ggml_tensor * dst = ggml_mul_mat_ext(ctx, a, b, scale, nullptr);
+                ggml_cgraph * graph = ggml_new_graph_custom(ctx, 32, false);
+                ggml_build_forward_expand(graph, dst);
+                ggml_cplan plan = ggml_graph_plan(graph, c.threads, nullptr);
+                std::vector<uint8_t> work(plan.work_size);
+                plan.work_data = work.data();
+                plan.use_ref = true;
+                const auto status = ggml_graph_compute(graph, &plan);
+                std::vector<uint8_t> ref(ggml_nbytes(dst));
+                std::memcpy(ref.data(), dst->data, ref.size());
+                std::memset(dst->data, 0xa5, ref.size());
+                plan.use_ref = false;
+                const bool failed = status != GGML_STATUS_SUCCESS || ggml_graph_compute(graph, &plan) != GGML_STATUS_SUCCESS ||
+                                    std::memcmp(ref.data(), dst->data, ref.size()) != 0;
+                if (failed || verbose) {
+                    printf("nvfp4 mul_mat %s -> %s k=%d m=%d n=%3d: %s\n",
+                           ggml_type_name(c.input), ggml_type_name(out), k, m, n, RESULT_STR[failed]);
+                }
+                num_failed += failed;
+                ggml_free(ctx);
+            }
+        }
+    }
+    return num_failed;
+}
+
 static int test_vec_dot_f32(bool verbose) {
     const auto * f32 = ggml_get_type_traits_cpu(GGML_TYPE_F32);
     int num_failed = 0;
@@ -511,6 +580,7 @@ int main(int argc, char * argv[]) {
     num_failed += test_vec_dot_f32(verbose);
     num_failed += test_f8_e4m3(verbose);
     num_failed += test_vec_dot_q(verbose);
+    num_failed += test_nvfp4_mul_mat(verbose);
     num_failed += test_quantize_imatrix_degenerate(verbose);
     num_failed += test_ptq1_0_roundtrip(verbose);
 

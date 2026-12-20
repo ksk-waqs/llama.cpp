@@ -990,6 +990,10 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
 
     std::vector<float> features_buf; // [n_chunk, n_embd_enc] gathered target features
 
+    // Границы последовательностей нужны и при обработке запроса, и при проверке предложений.
+    std::vector<int32_t> i_batch_beg;
+    std::vector<int32_t> i_batch_end;
+
     std::vector<common_sampler_ptr> smpls;
 
     // backend sampler chain per seq, attached to ctx_dft
@@ -1224,8 +1228,8 @@ public:
         const int32_t n_tokens = batch_in.size();
 
         // per-seq inclusive batch range (assumes each seq's tokens are contiguous in the batch)
-        std::vector<int32_t> i_batch_beg(n_seq, -1);
-        std::vector<int32_t> i_batch_end(n_seq, -1);
+        i_batch_beg.assign(n_seq, -1);
+        i_batch_end.assign(n_seq, -1);
         for (int32_t k = 0; k < n_tokens; ++k) {
             const llama_seq_id seq_id = batch_in.tokens[k].seq_id;
             if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
@@ -1688,6 +1692,11 @@ public:
 struct common_speculative_impl_draft_dflash2 final : public common_speculative_impl_draft_dflash {
     int32_t selector_top_k = 0;
 
+    // Память этих векторов используется повторно для каждого блока.
+    std::vector<int32_t> i_block_beg;
+    std::vector<float>   probs;
+    std::vector<int32_t> sorted_idx;
+
     // probabilistic drafting: one generator per sequence and the seed it was last seeded with (-1: reseed)
     std::vector<std::mt19937> dflash2_rng;
     std::vector<int64_t>      dflash2_seed;
@@ -1723,9 +1732,9 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
         batch.clear();
 
         // build one batch holding every drafting sequence's noise block into a single decode
-        // record where each block starts and its size
-        std::vector<int32_t> i_block_beg(n_seq, -1);
-        std::vector<int32_t> n_block    (n_seq,  0);
+        // Длина блока вместе с опорным токеном одинакова у всех активных последовательностей.
+        const int32_t n_block_tokens = params.n_max + 1;
+        i_block_beg.assign(n_seq, -1);
 
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             auto & dp = dparams[seq_id];
@@ -1733,14 +1742,9 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                 continue;
             }
 
-            common_sampler_reset(smpls[seq_id].get());
-
             const int32_t n = (int32_t) dp.pos0;
 
-            const int32_t n_draft = params.n_max;
-            const int32_t n_block_tokens = n_draft + 1;
             i_block_beg[seq_id] = batch.size();
-            n_block    [seq_id] = n_block_tokens;
             for (int32_t i = 0; i < n_block_tokens; ++i) {
                 batch.add(i == 0 ? dp.id_last : mask_token_id, n + i, seq_id, false);
             }
@@ -1763,8 +1767,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
             }
             auto & dp = dparams[seq_id];
 
-            const int32_t beg            = i_block_beg[seq_id];
-            const int32_t n_block_tokens = n_block[seq_id];
+            const int32_t beg = i_block_beg[seq_id];
 
             auto & result = *dp.result;
 
@@ -1782,9 +1785,6 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                 // the default seed means random; mixed so it differs from the target's, as in spec_retune
                 dflash2_rng[seq_id].seed(dp.seed == LLAMA_DEFAULT_SEED ? std::random_device{}() : dp.seed ^ 0x85ebca6bu);
             }
-
-            std::vector<float>   probs;
-            std::vector<int32_t> sorted_idx;
 
             int32_t predecessor = 0;
             for (int32_t i = 1; i < n_block_tokens; ++i) {

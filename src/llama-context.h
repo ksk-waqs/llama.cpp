@@ -430,6 +430,10 @@ private:
     std::vector<swap_info> output_swaps;
 
     ggml_backend_sched_ptr sched;
+#ifdef _WIN32
+    friend bool llama_glimmer_studio_init(llama_context * target, llama_context * draft);
+    std::shared_ptr<struct llama_glimmer_studio> glimmer_studio;
+#endif
 
     // the context passed as llama_context_params::ctx_other, e.g. the target of a draft context, it must outlive this context
     llama_context * ctx_parent = nullptr;

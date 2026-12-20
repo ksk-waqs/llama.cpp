@@ -181,6 +181,8 @@ set(LLAMA_CONTEXT_TEST_SRC
 )
 llama_build(${LLAMA_CONTEXT_TEST_SRC})
 
+llama_build_and_test(test-glimmer-budget.cpp LABEL behavior LINK llama)
+
 if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     # these tests are disabled on Windows because they use internal functions not exported with LLAMA_API (when building with shared libraries)
     llama_build_and_test(test-unicode.cpp  LABEL behavior  LINK llama  ARGS ${PROJECT_SOURCE_DIR}/tests/pre-tokenizer)
@@ -280,7 +282,7 @@ set_tests_properties(
 # To avoid recreating the model use the fixture exclude any option:
 # -FA "^speculative-model$"
 llama_build_and_test(test-speculative-rejection-sampling.cpp ARGS
-    -m "${SPEC_TARGET_DIR}/llama-dense.gguf")
+    -m "${SPEC_TARGET_DIR}/llama-dense.gguf" --override-kv tokenizer.ggml.eos_token_id=int:4)
 set_tests_properties(test-speculative-rejection-sampling PROPERTIES FIXTURES_REQUIRED speculative-model)
 
 # Test context state handling across all architectures, using the generated dummy models

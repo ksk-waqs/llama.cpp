@@ -1189,7 +1189,7 @@ ggml_backend_buffer_type_t llama_model_loader::lazy_read::buft() {
     return ggml_backend_dev_buffer_type(cpu_dev);
 }
 
-bool llama_model_loader::lazy_read::add(const std::string & name, const ggml_tensor * t, const llama_tensor_weight * w) {
+bool llama_model_loader::lazy_read::add(const std::string & name, const ggml_tensor * t, const llama_tensor_weight * w, bool no_alloc) {
     if (mode == LLAMA_LAZY_MODE_OFF) {
         return false;
     }
@@ -1207,6 +1207,16 @@ bool llama_model_loader::lazy_read::add(const std::string & name, const ggml_ten
     }
 
     if (w) {
+        // Встроенный GGUF может начинаться с произвольного байта. Ленивое чтение отображает
+        // файл даже при LOAD_MODE_NONE, поэтому проверка общего режима mmap его не защищает.
+        const size_t alignment = ggml_backend_buft_get_alignment(buft());
+        if (w->offs % alignment != 0) {
+            throw std::runtime_error(format("lazy tensor '%s' at file offset %zu is not %zu byte aligned",
+                    name.c_str(), w->offs, alignment));
+        }
+        if (no_alloc) {
+            return true;
+        }
         ranges[w->idx].emplace_back(w->offs, w->offs + ggml_nbytes(t));
         tensors.insert(name);
 
@@ -1220,7 +1230,7 @@ bool llama_model_loader::lazy_read::add(const std::string & name, const ggml_ten
 struct ggml_tensor * llama_model_loader::create_tensor(
         const llama_hparams & hparams, const buft_list_t * buft_list_cpu, const buft_list_t * buft_list_input, const buft_list_t * buft_list_output,
         const buft_list_t * buft_list_layer, const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags) {
-    // set below, before buft_for_tensor() runs
+    // У обычных ленивых тензоров размещение известно сразу, у TENSOR_MAP_HOST — после выбора устройства.
     bool is_lazy = false;
 
     auto ctx_for_buft = [&](ggml_backend_buffer_type_t buft) -> ggml_context * {
@@ -1437,6 +1447,15 @@ struct ggml_tensor * llama_model_loader::create_tensor(
             buft = ggml_backend_dev_buffer_type(cpu_dev);
         }
 
+        // Сначала учитываем --fit и явные назначения. Не трогаем веса в памяти устройства.
+        if ((flags & TENSOR_MAP_HOST) && !files.empty() && ggml_backend_buft_is_host(buft)) {
+            if (!lazy.add(tn.str(), t_meta, &require_weight(tn.str().c_str()), no_alloc)) {
+                throw std::runtime_error(format("cannot map host tensor '%s'", tn.str().c_str()));
+            }
+            is_lazy = true;
+            buft = lazy_read::buft();
+        }
+
         if (buft != buft_list->front().second) {
             if (n_tensors_moved == 0) {
                 first_tensor_moved_name = t_meta->name;
@@ -1506,7 +1525,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(
 
     if (flags & TENSOR_READ_LAZY) {
         // the decision must not depend on the load mode, or the memory-fit pass (no_alloc, no mmap)
-        is_lazy = lazy.add(tn.str(), cur, no_alloc ? nullptr : &require_weight(tn.str().c_str()));
+        is_lazy = lazy.add(tn.str(), cur, no_alloc ? get_weight(tn.str().c_str()) : &require_weight(tn.str().c_str()), no_alloc);
     }
 
     ggml_tensor t_meta = *cur;

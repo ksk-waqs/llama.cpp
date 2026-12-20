@@ -17,6 +17,7 @@
 #include <cstring>
 #include <cstdint>
 #include <filesystem>
+#include <fstream>
 #include <functional>
 #include <memory>
 #include <random>
@@ -1152,6 +1153,85 @@ static std::vector<float> get_logits(
     return ret;
 }
 
+// Даже при LOAD_MODE_NONE ленивый вход Glimmer читается через mmap.
+// Обычное чтение поддерживает GGUF с любым смещением внутри файла.
+static bool test_glimmer_lazy_alignment(const std::string & path, const std::vector<llama_token> & tokens,
+                                        const std::vector<float> & reference) {
+    const std::string embedded = get_tmp_gguf_path();
+    {
+        std::ifstream src(path, std::ios::binary);
+        std::ofstream dst(embedded, std::ios::binary);
+        dst.put('\0') << src.rdbuf();
+        dst.close();
+        if (!src || !dst) {
+            std::filesystem::remove(embedded);
+            return false;
+        }
+    }
+
+    ggml_backend_dev_t devices[] = { nullptr };
+    auto params = llama_model_default_params();
+    params.devices = devices;
+    params.load_mode = LLAMA_LOAD_MODE_NONE;
+    params.use_extra_bufts = false;
+    params.progress_callback = silent_model_load_progress;
+
+    auto check = [&](bool shifted, llama_lazy_mode lazy, bool no_alloc) {
+        const auto & name = shifted ? embedded : path;
+        std::unique_ptr<FILE, decltype(&fclose)> file(fopen(name.c_str(), "rb"), fclose);
+        if (!file || fseek(file.get(), shifted ? 1 : 0, SEEK_SET) != 0) {
+            return false;
+        }
+        params.lazy_mode = lazy;
+        params.no_alloc = no_alloc;
+        if (shifted && lazy == LLAMA_LAZY_MODE_ON) {
+            // Принимаем только штатный отказ с указанием причины.
+            bool alignment_error = false;
+            ggml_log_callback callback;
+            void * user_data;
+            llama_log_get(&callback, &user_data);
+            llama_log_set([](ggml_log_level level, const char * text, void * data) {
+                if (level == GGML_LOG_LEVEL_ERROR && strstr(text, "token_embd.weight") && strstr(text, "aligned")) {
+                    *static_cast<bool *>(data) = true;
+                }
+            }, &alignment_error);
+            llama_model_ptr model(llama_model_load_from_file_ptr(file.get(), params));
+            llama_log_set(callback, user_data);
+            return !model && alignment_error;
+        }
+
+        llama_model_ptr model(llama_model_load_from_file_ptr(file.get(), params));
+        if (!model || (llama_model_lazy_size(model.get()) > 0) != (lazy == LLAMA_LAZY_MODE_ON)) {
+            return false;
+        }
+        if (no_alloc) {
+            return true;
+        }
+        auto cp = llama_context_default_params();
+        cp.n_ctx = 0;
+        cp.n_threads = cp.n_threads_batch = 4;
+        cp.n_ubatch = 64;
+        llama_context_ptr ctx(llama_init_from_model(model.get(), cp));
+        return ctx && get_logits(model.get(), ctx.get(), tokens) == reference;
+    };
+
+    bool ok = true;
+    for (bool shifted : {false, true}) {
+        for (auto lazy : {LLAMA_LAZY_MODE_OFF, LLAMA_LAZY_MODE_ON}) {
+            // Оценка памяти для --fit должна принимать те же файлы, что и реальная загрузка.
+            for (bool no_alloc : {true, false}) {
+                if (!check(shifted, lazy, no_alloc)) {
+                    LOG_ERR("%s: Glimmer LOAD_MODE_NONE, offset=%d, lazy=%s, no_alloc=%d failed\n",
+                            __func__, int(shifted), lazy == LLAMA_LAZY_MODE_ON ? "on" : "off", int(no_alloc));
+                    ok = false;
+                }
+            }
+        }
+    }
+    std::filesystem::remove(embedded);
+    return ok;
+}
+
 // entries [n/4, n/2) are embd rows, decoded either as token/embd/token chunks or as one mixed batch
 // returns the llama_process() error code
 static int32_t get_logits_mixed(
@@ -1801,6 +1881,12 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                         }
 
                         fclose(file);
+                        if (arch == LLM_ARCH_MUSE_GLIMMER && llama_supports_mmap() && dc.devs.size() == 1 &&
+                                ggml_backend_dev_type(dc.devs.front()) == GGML_BACKEND_DEVICE_TYPE_CPU &&
+                                !test_glimmer_lazy_alignment(path, tokens, logits_cpu)) {
+                            test_ok = false;
+                            status_roundtrip = "\033[1;31mFAIL\033[0m (lazy)";
+                        }
                         std::filesystem::remove(path);
                     }
                 }

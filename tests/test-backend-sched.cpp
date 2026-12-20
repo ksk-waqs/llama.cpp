@@ -18,6 +18,7 @@
 
 #include <algorithm>
 #include <cinttypes>
+#include <cmath>
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
@@ -755,6 +756,117 @@ static bool count_copy_cb(ggml_backend_t, const ggml_tensor *, ggml_tensor * dst
     return false;
 }
 
+// Два разных входа и несколько проходов с повторным использованием адресов.
+// После установки обработчика копий все веса снова должны пройти через него.
+static test_result test_nvfp4_weight_prefetch(ggml_backend_t gpu, ggml_backend_t cpu, int n) {
+    constexpr int k = 512, depth = 6, graph_size = 128;
+    auto * host = ggml_backend_dev_host_buffer_type(ggml_backend_get_device(gpu));
+    if (!host || ggml_backend_supports_buft(gpu, host)) {
+        return skip("no separate host memory");
+    }
+    ggml_context_ptr weights(ggml_init({3*depth*ggml_tensor_overhead(), nullptr, true}));
+    ggml_tensor * w[depth], * scale[depth], * input_scale[depth];
+    for (int i = 0; i < depth; ++i) {
+        w[i] = ggml_new_tensor_2d(weights.get(), GGML_TYPE_NVFP4, k, k);
+        scale[i] = ggml_new_tensor_1d(weights.get(), GGML_TYPE_F32, 1);
+        input_scale[i] = ggml_new_tensor_1d(weights.get(), GGML_TYPE_F32, 1);
+    }
+    ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors_from_buft(weights.get(), host));
+    if (!buf || ggml_backend_buffer_get_type(buf.get()) != host) {
+        return skip("could not allocate pinned weights");
+    }
+    ggml_backend_buffer_set_usage(buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+    std::mt19937 rnd(42);
+    std::vector<float> data(k*k);
+    for (int i = 0; i < depth; ++i) {
+        for (float & v : data) {
+            v = (int(rnd() % 127) - 63) / 1024.0f;
+        }
+        ggml_get_type_traits(GGML_TYPE_NVFP4)->from_float_ref(data.data(), w[i]->data, k*k);
+        const float a = 1.0f + i*0.0625f, b = 1.0f;
+        ggml_backend_tensor_set(scale[i], &a, 0, sizeof(a));
+        ggml_backend_tensor_set(input_scale[i], &b, 0, sizeof(b));
+    }
+
+    ggml_backend_t backends[] = { gpu, cpu };
+    ggml_backend_buffer_type_t bufts[] = { ggml_backend_get_default_buffer_type(gpu), host };
+    std::vector<float> refs[2];
+    size_t baseline_size = 0;
+    for (int mode : {0, 1, 2}) {
+        ggml_context_ptr ctx(ggml_init({1024*1024, nullptr, true}));
+        ggml_backend_sched_ptr sched(ggml_backend_sched_new(backends, bufts, 2, graph_size, false, true));
+        if (mode && !ggml_backend_sched_enable_weight_prefetch(sched.get())) {
+            return skip("weight prefetch unavailable");
+        }
+        copy_cb_state state;
+        if (mode == 2) {
+            ggml_backend_sched_set_copy_callback(sched.get(), count_copy_cb, &state);
+        }
+        auto * gf = ggml_new_graph_custom(ctx.get(), graph_size, false);
+        auto * input = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, k, n);
+        ggml_set_input(input);
+        ggml_backend_sched_set_tensor_backend(sched.get(), input, gpu);
+        auto * cur = ggml_add(ctx.get(), input, input);
+        ggml_backend_sched_set_tensor_backend(sched.get(), cur, gpu);
+        for (int i = 0; i < depth; ++i) {
+            cur = ggml_mul_mat_ext(ctx.get(), w[i], cur, scale[i], input_scale[i]);
+            if (!backend_supports_op(gpu, cur)) {
+                return skip("NVFP4 not supported");
+            }
+            ggml_backend_sched_set_tensor_backend(sched.get(), cur, gpu);
+        }
+        ggml_set_output(cur);
+        ggml_build_forward_expand(gf, cur);
+        if (!ggml_backend_sched_alloc_graph(sched.get(), gf) || ggml_backend_sched_get_n_splits(sched.get()) < depth) {
+            return fail("missing NVFP4 splits");
+        }
+        const size_t size = ggml_backend_sched_get_buffer_size(sched.get(), gpu);
+        if (!mode) {
+            baseline_size = size;
+        } else if ((mode == 1 && size <= baseline_size) || (mode == 2 && size != baseline_size)) {
+            return fail("unexpected allocation, mode=%d, bytes=%zu vs %zu", mode, size, baseline_size);
+        }
+        int evaluated = 0;
+        for (int pass = 0; pass < 8; ++pass) {
+            // Обработчик можно добавить и убрать уже после размещения графа.
+            if (mode == 1 && pass == 2) {
+                ggml_backend_sched_set_eval_callback(sched.get(), [](ggml_tensor * t, bool ask, void * userdata) {
+                    if (!ask && t->op == GGML_OP_MUL_MAT) {
+                        ++*static_cast<int *>(userdata);
+                    }
+                    return true;
+                }, &evaluated);
+            }
+            if (mode == 1 && pass == 4) {
+                ggml_backend_sched_set_eval_callback(sched.get(), nullptr, nullptr);
+            }
+            ggml_backend_tensor_set(input, data.data() + (pass % 2)*k*n, 0, ggml_nbytes(input));
+            if (ggml_backend_sched_graph_compute(sched.get(), gf) != GGML_STATUS_SUCCESS) {
+                return fail("compute failed, mode=%d", mode);
+            }
+            std::vector<float> out(k*n);
+            ggml_backend_tensor_get(cur, out.data(), 0, ggml_nbytes(cur));
+            auto & ref = refs[pass % 2];
+            if (ref.empty()) {
+                if (std::any_of(out.begin(), out.end(), [](float v) { return !std::isfinite(v); }) ||
+                        (pass == 1 && out == refs[0])) {
+                    return fail("invalid baseline");
+                }
+                ref = out;
+            } else if (memcmp(out.data(), ref.data(), ggml_nbytes(cur)) != 0) {
+                return fail("different result, mode=%d, pass=%d", mode, pass);
+            }
+        }
+        if (mode == 2 && state.count != 8*depth*3) {
+            return fail("missed copy callback");
+        }
+        if (mode == 1 && evaluated != 2*depth) {
+            return fail("missed evaluation callback");
+        }
+    }
+    return TEST_OK;
+}
+
 // host weights read by every pass, like the weights of a looped layer
 // each split must get its own copy: one copy callback per split, and the compute buffer does not grow with the passes
 static test_result test_host_weight_read_by_several_splits(ggml_backend_t gpu, ggml_backend_t cpu, int64_t tensor_len) {
@@ -1478,6 +1590,13 @@ int main(int argc, char ** argv) {
     for (size_t b_id = 0; b_id < n_non_cpu_backends; b_id++) {
         ggml_backend_t backend      = backend_ptrs[b_id];
         const char *   name_backend = ggml_backend_name(backend);
+
+        if (strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(ggml_backend_get_device(backend))), "CUDA") == 0) {
+            for (int n : {8, 64}) {
+                case_begin("test_nvfp4_weight_prefetch %-8s n = %d", name_backend, n);
+                case_end(test_nvfp4_weight_prefetch(backend, cpu, n));
+            }
+        }
 
         for (bool use_device_host_buft : { false, true }) {
             // without a host buffer type this case is a duplicate of the pageable one

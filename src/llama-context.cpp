@@ -10,6 +10,9 @@
 #include "llama-mmap.h"
 #include "llama-model.h"
 #include "llama-moe-cache.h"
+#ifdef _WIN32
+#include "llama-glimmer-studio.h"
+#endif
 #include "llama-ext.h"
 #include "llama-sampler.h"
 #include "llama.h"
@@ -17,6 +20,7 @@
 #include <algorithm>
 #include <cinttypes>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
@@ -679,6 +683,10 @@ llama_context::~llama_context() {
     // wait for any pending asynchronous copies into the output buffers before they are freed
     synchronize();
 
+#ifdef _WIN32
+    glimmer_studio.reset();
+#endif
+
     // the MoE cache reads its counters from the devices
     moe_cache.reset();
 
@@ -865,7 +873,17 @@ void llama_context::sched_new(const sched_params & params) {
 
     sched.reset(sched_next);
 
-    ggml_backend_sched_set_copy_callback(sched.get(), sched_copy_experts, this);
+    // Плотная Glimmer без кэша экспертов не использует sched_copy_experts.
+    // У --fit и рабочего графа должен совпадать срок жизни буферов копий.
+    const char * upload = std::getenv("LLAMA_GLIMMER_PREFETCH");
+    const bool upload_weights = upload && strcmp(upload, "1") == 0 && !parent && !sched_child &&
+            !params.parallel && params.op_offload && !moe_cache && !opt_ctx && !cparams.training && !cparams.cb_eval &&
+            model.arch == LLM_ARCH_MUSE_GLIMMER && llama_model_ftype(&model) == LLAMA_FTYPE_MOSTLY_NVFP4 &&
+            model.hparams.n_expert == 0 && model.n_devices() == 1 &&
+            model.n_gpu_layers() > model.hparams.n_layer_all && ggml_backend_sched_enable_weight_prefetch(sched.get());
+    if (!upload_weights) {
+        ggml_backend_sched_set_copy_callback(sched.get(), sched_copy_experts, this);
+    }
     ggml_backend_sched_set_realloc_callback(sched.get(), sched_graph_realloc, this);
 
     if (parent != nullptr) {
@@ -2184,6 +2202,21 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         //LLAMA_LOG_INFO("graph set inputs time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
     }
 
+#ifdef _WIN32
+    // Сброс очереди обязателен и при исключениях. Служебные графы сдвига KV
+    // сюда не попадают, поэтому для них не читаем блоки FFN с диска.
+    struct glimmer_batch {
+        llama_glimmer_studio * state;
+        ~glimmer_batch() {
+            if (state) {
+                state->finish();
+            }
+        }
+    } batch_io{ model.arch == LLM_ARCH_MUSE_GLIMMER ? glimmer_studio.get() : nullptr };
+    if (batch_io.state) {
+        batch_io.state->prepare();
+    }
+#endif
     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
@@ -3509,6 +3542,12 @@ ggml_status llama_context::graph_compute(
 bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph, void * user_data) {
     auto * lctx = static_cast<llama_context *>(user_data);
 
+#ifdef _WIN32
+    if (lctx->glimmer_studio && lctx->glimmer_studio->copy(backend, src, dst)) {
+        return true;
+    }
+#endif
+
     // the slot maps of the MoE cache
     if (lctx->moe_cache && lctx->moe_cache->copy(backend, src, dst, graph)) {
         return true;
@@ -4643,9 +4682,20 @@ void llama_context::opt_init(struct llama_model * model, struct llama_opt_params
         LLAMA_LOG_WARN("%s: n_ubatch (%u) != n_ctx (%u), the K and V projections will not receive gradients\n", __func__, n_ubatch, cparams.n_ctx);
     }
 
+    // Существующий планировщик может использоваться повторно. До пересчёта
+    // памяти отменяем опережающие копии изменяемых параметров.
+    if (model->arch == LLM_ARCH_MUSE_GLIMMER && sched) {
+        ggml_backend_sched_set_copy_callback(sched.get(), sched_copy_experts, this);
+    }
+
     // the training graph is different, need to reserve again
     sched_need_reserve = true;
     sched_reserve();
+
+    // При неполном микробатче новый планировщик мог быть создан без cparams.training.
+    if (model->arch == LLM_ARCH_MUSE_GLIMMER) {
+        ggml_backend_sched_set_copy_callback(sched.get(), sched_copy_experts, this);
+    }
 
     ggml_opt_params opt_params = ggml_opt_default_params(sched.get(), GGML_OPT_LOSS_TYPE_CROSS_ENTROPY);
     opt_params.opt_period      = n_batch / n_ubatch;

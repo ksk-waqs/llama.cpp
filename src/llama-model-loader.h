@@ -69,6 +69,7 @@ struct llama_model_loader {
     static const int TENSOR_ALLOW_RESHAPE   = 1 << 4;
     static const int TENSOR_READ_LAZY       = 1 << 5; // read rows on demand instead of loading whole tensor; requires mmap for now
     static const int TENSOR_NO_SCALE        = 1 << 6; // this weight takes no dequantization scale
+    static const int TENSOR_MAP_HOST        = 1 << 7; // читать из отображения только при размещении на CPU
 
     int n_kv      = 0;
     int n_tensors = 0;
@@ -89,9 +90,8 @@ struct llama_model_loader {
         // set by the caller before the create_tensor() calls
         enum llama_lazy_mode mode = LLAMA_LAZY_MODE_OFF;
 
-        // decide whether this tensor is read lazily
-        // pass w to also record it, or nullptr to only ask
-        bool add(const std::string & name, const ggml_tensor * t, const llama_tensor_weight * w);
+        // Без выделения памяти проверяем известное смещение, но не создаём диапазон для отображения.
+        bool add(const std::string & name, const ggml_tensor * t, const llama_tensor_weight * w, bool no_alloc);
 
         bool any() const {
             return !ranges.empty();

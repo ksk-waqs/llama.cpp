@@ -1,5 +1,8 @@
 #include "models.h"
 
+#include <cstdlib>
+#include <cstring>
+
 void llama_model_muse_glimmer::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
     ml.get_key(LLM_KV_ATTENTION_SLIDING_WINDOW,    hparams.n_swa);
@@ -19,10 +22,22 @@ void llama_model_muse_glimmer::load_arch_hparams(llama_model_loader & ml) {
     }
 }
 
-void llama_model_muse_glimmer::load_arch_tensors(llama_model_loader &) {
+void llama_model_muse_glimmer::load_arch_tensors(llama_model_loader & ml) {
     LLAMA_LOAD_LOCALS;
 
-    tok_embd    = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD,  "weight"), {n_embd, n_vocab}, 0);
+    // Вход и выход у Glimmer раздельные. Для входа достаточно строк текущих токенов.
+    const int embedding_flags = params.lazy_mode == LLAMA_LAZY_MODE_ON ? TENSOR_READ_LAZY : 0;
+    // При малом запасе commit в Windows не дублируем матрицы из GGUF в CUDA_Host.
+    // На шаге no_alloc выбираем те же тензоры, чтобы --fit видел рабочий граф.
+    const char * map_ffn = std::getenv("LLAMA_GLIMMER_MAP_FFN");
+    int ffn_flags = 0;
+    if (map_ffn && std::strcmp(map_ffn, "1") == 0) {
+        if (!embedding_flags || ftype() != LLAMA_FTYPE_MOSTLY_NVFP4 || ml.files.size() != 1) {
+            throw std::runtime_error("mapped FFN requires a single NVFP4 GGUF and --lazy-mode on");
+        }
+        ffn_flags = llama_model_loader::TENSOR_MAP_HOST;
+    }
+    tok_embd    = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD,  "weight"), {n_embd, n_vocab}, embedding_flags);
     output_norm = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM, "weight"), {n_embd}, 0);
     output      = create_tensor(tn(LLM_TENSOR_OUTPUT,      "weight"), {n_embd, n_vocab}, 0);
 
@@ -49,9 +64,9 @@ void llama_model_muse_glimmer::load_arch_tensors(llama_model_loader &) {
         layer.ffn_post_norm = create_tensor(tn(LLM_TENSOR_FFN_POST_NORM, "weight", i), {n_embd}, 0);
 
         // Dense FFN (unlike afmoe, no MoE branches).
-        layer.ffn_gate = create_tensor(tn(LLM_TENSOR_FFN_GATE, "weight", i), {n_embd, n_ff}, 0);
-        layer.ffn_down = create_tensor(tn(LLM_TENSOR_FFN_DOWN, "weight", i), {n_ff, n_embd}, 0);
-        layer.ffn_up   = create_tensor(tn(LLM_TENSOR_FFN_UP,   "weight", i), {n_embd, n_ff}, 0);
+        layer.ffn_gate = create_tensor(tn(LLM_TENSOR_FFN_GATE, "weight", i), {n_embd, n_ff}, ffn_flags);
+        layer.ffn_down = create_tensor(tn(LLM_TENSOR_FFN_DOWN, "weight", i), {n_ff, n_embd}, ffn_flags);
+        layer.ffn_up   = create_tensor(tn(LLM_TENSOR_FFN_UP,   "weight", i), {n_embd, n_ff}, ffn_flags);
     }
 }
 

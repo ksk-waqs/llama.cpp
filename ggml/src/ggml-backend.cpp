@@ -1202,6 +1202,7 @@ struct ggml_backend_sched_split {
     struct ggml_backend_sched_split_input * inputs;
     int n_inputs;
     int inputs_capacity;
+    bool early_weights;
     // graph view of this split
     struct ggml_cgraph graph;
 };
@@ -1283,6 +1284,16 @@ struct ggml_backend_sched {
     int n_prefetched;
     int prefetch_split;     // the split that reads the prefetched inputs
     int prefetch_backend_id; // the backend that copies them
+
+    // Отдельный поток загрузки на том же устройстве. События упорядочивают
+    // повторное использование адресов и чтение скопированных весов.
+    struct {
+        ggml_backend_buffer_type_t host;
+        ggml_backend_t queue;
+        ggml_backend_event_t released;
+        ggml_backend_event_t loaded;
+        bool tried;
+    } upload;
 };
 
 #define hash_id(tensor) ggml_hash_find_or_insert(&sched->hash_set, tensor)
@@ -2050,10 +2061,40 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
 
     int n_dep_nodes_added = 0;
 
-    for (int i = 0; i < sched->n_splits; i++) {
-        struct ggml_backend_sched_split * split = &sched->splits[i];
+    // Меняем только порядок размещения в графе аллокатора. Опережающий перенос
+    // допустим для постоянных весов со своей копией на каждую часть графа.
+    // Решение не зависит от того, какие ветви вычисляются в этом вызове.
+    auto early_weights = [&](int i) {
+        if (!sched->upload.host || sched->callback_copy || sched->callback_eval ||
+                i == 0 || sched->splits[i - 1].backend_id != 0) {
+            return false;
+        }
+        const auto & part = sched->splits[i];
+        if (part.backend_id != 0 || !part.graph.n_nodes || part.n_inputs != 3) {
+            return false;
+        }
+        const auto * mm = part.graph.nodes[0];
+        if (mm->op != GGML_OP_MUL_MAT || mm->src[0] != part.inputs[0].copy ||
+                mm->src[2] != part.inputs[1].copy || mm->src[3] != part.inputs[2].copy) {
+            return false;
+        }
+        for (int j = 0; j < part.n_inputs; ++j) {
+            const auto & item = part.inputs[j];
+            const auto * src = item.tensor;
+            if (j == 0 ? src->type != GGML_TYPE_NVFP4 : src->type != GGML_TYPE_F32 || !ggml_is_scalar(src)) {
+                return false;
+            }
+            if (!item.is_split_copy || src->view_src || src->op != GGML_OP_NONE ||
+                    (src->flags & (GGML_TENSOR_FLAG_INPUT | GGML_TENSOR_FLAG_PARAM)) ||
+                    !ggml_is_contiguous(src) || !ggml_backend_sched_is_host_weight(src) ||
+                    ggml_backend_buffer_get_type(src->buffer) != sched->upload.host) {
+                return false;
+            }
+        }
+        return true;
+    };
 
-        // add inputs to the graph copy so that they are allocated by ggml-alloc at the start of the split
+    auto add_inputs = [&](ggml_backend_sched_split * split) {
         for (int j = 0; j < split->n_inputs; j++) {
             assert(graph_copy->size > (graph_copy->n_nodes + 1));
 
@@ -2070,6 +2111,24 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
             // add a dependency to the input copy so that it is allocated at the start of the split
             sched->node_backend_ids[graph_copy->n_nodes] = split->backend_id;
             graph_copy->nodes[graph_copy->n_nodes++] = input_cpy;
+        }
+    };
+
+    for (int i = 0; i < sched->n_splits; i++) {
+        struct ggml_backend_sched_split * split = &sched->splits[i];
+
+        if (i == 0) {
+            split->early_weights = false;
+        }
+        if (!split->early_weights) {
+            add_inputs(split);
+        }
+        if (i + 1 < sched->n_splits) {
+            auto * next = &sched->splits[i + 1];
+            next->early_weights = early_weights(i + 1);
+            if (next->early_weights) {
+                add_inputs(next);
+            }
         }
 
         for (int j = split->i_start; j < split->i_end; j++) {
@@ -2373,11 +2432,62 @@ static void ggml_backend_sched_prefetch_inputs(ggml_backend_sched_t sched, int s
     }
 }
 
+static bool ggml_backend_sched_upload_weights(ggml_backend_sched_t sched, int i) {
+    if (i >= sched->n_splits || !sched->splits[i].early_weights || sched->callback_copy || sched->callback_eval) {
+        return false;
+    }
+    auto & part = sched->splits[i];
+    if (!part.inputs[0].requires_copy) {
+        return false;
+    }
+    auto & up = sched->upload;
+    auto * compute = sched->backends[0];
+    for (int j = 0; j < part.n_inputs; ++j) {
+        const auto & item = part.inputs[j];
+        if (item.requires_copy && (!item.tensor->data || !item.copy || !item.copy->data || !item.copy->buffer ||
+                item.copy->view_src || !ggml_are_same_layout(item.tensor, item.copy) ||
+                ggml_backend_buffer_get_usage(item.copy->buffer) != GGML_BACKEND_BUFFER_USAGE_COMPUTE ||
+                ggml_backend_buffer_get_type(item.copy->buffer) != sched->bufts[0])) {
+            return false;
+        }
+    }
+    if (!up.tried) {
+        up.tried = true;
+        auto * dev = ggml_backend_get_device(compute);
+        up.released = ggml_backend_event_new(dev);
+        up.loaded = ggml_backend_event_new(dev);
+        if (up.released && up.loaded) {
+            up.queue = ggml_backend_dev_init(dev, nullptr);
+        }
+        if (!up.queue) {
+            GGML_LOG_WARN("%s: unavailable, using standard copies\n", __func__);
+        } else {
+            GGML_LOG_INFO("%s: NVFP4 weight prefetch active on %s\n", __func__, ggml_backend_dev_name(dev));
+        }
+    }
+    if (!up.queue) {
+        return false;
+    }
+    // Вычисления до предыдущей части могут использовать те же адреса.
+    // После released адреса принадлежат только входам этой части.
+    ggml_backend_event_record(up.released, compute);
+    ggml_backend_event_wait(up.queue, up.released);
+    for (int j = 0; j < part.n_inputs; ++j) {
+        const auto & item = part.inputs[j];
+        if (item.requires_copy) {
+            ggml_backend_tensor_set_async(up.queue, item.copy, item.tensor->data, 0, ggml_nbytes(item.tensor));
+        }
+    }
+    ggml_backend_event_record(up.loaded, up.queue);
+    return true;
+}
+
 static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t sched) {
     GGML_ASSERT(sched);
     struct ggml_backend_sched_split * splits = sched->splits;
 
     int prev_backend_id = -1;
+    bool pending_weights = false;
 
     for (int split_id = 0; split_id < sched->n_splits; split_id++) {
         struct ggml_backend_sched_split * split = &splits[split_id];
@@ -2410,14 +2520,19 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         // after the copies above, which may read host memory reused by the copies of the next split
         // before the weights, whose copy callback may queue large uploads
         ggml_backend_sched_prefetch_inputs(sched, split_id);
-        for (int input_id = 0; input_id < split->n_inputs; input_id++) {
-            struct ggml_tensor * input = split->inputs[input_id].tensor;
-            if (ggml_backend_sched_is_host_weight(input) && ggml_backend_sched_split_input_requires_copy(sched, &split->inputs[input_id])) {
-                ggml_backend_sched_copy_input(sched, split, input_id);
+        if (pending_weights) {
+            ggml_backend_event_wait(split_backend, sched->upload.loaded);
+        } else {
+            for (int input_id = 0; input_id < split->n_inputs; input_id++) {
+                struct ggml_tensor * input = split->inputs[input_id].tensor;
+                if (ggml_backend_sched_is_host_weight(input) && ggml_backend_sched_split_input_requires_copy(sched, &split->inputs[input_id])) {
+                    ggml_backend_sched_copy_input(sched, split, input_id);
+                }
             }
         }
 
         if (!sched->callback_eval) {
+            pending_weights = ggml_backend_sched_upload_weights(sched, split_id + 1);
             enum ggml_status ec = ggml_backend_graph_compute_async(split_backend, &split->graph);
             if (ec != GGML_STATUS_SUCCESS) {
                 return ec;
@@ -2598,6 +2713,12 @@ void ggml_backend_sched_free(ggml_backend_sched_t sched) {
     if (sched == NULL) {
         return;
     }
+    if (sched->upload.queue) {
+        ggml_backend_synchronize(sched->upload.queue);
+        ggml_backend_free(sched->upload.queue);
+    }
+    ggml_backend_event_free(sched->upload.loaded);
+    ggml_backend_event_free(sched->upload.released);
     for (int b = 0; b < sched->n_backends; b++) {
         for (int c = 0; c < sched->n_copies; c++) {
             ggml_backend_event_free(sched->events[b][c]);
@@ -2734,7 +2855,13 @@ enum ggml_status ggml_backend_sched_graph_compute_async(ggml_backend_sched_t sch
         }
     }
 
-    return ggml_backend_sched_compute_splits(sched);
+    const auto status = ggml_backend_sched_compute_splits(sched);
+    if (status != GGML_STATUS_SUCCESS && sched->upload.queue) {
+        // При досрочном выходе ожидание последней передачи могло не попасть в очередь вычислений.
+        ggml_backend_synchronize(sched->upload.queue);
+        ggml_backend_synchronize(sched->backends[0]);
+    }
+    return status;
 }
 
 void ggml_backend_sched_synchronize(ggml_backend_sched_t sched) {
@@ -2760,6 +2887,29 @@ void ggml_backend_sched_set_copy_callback(ggml_backend_sched_t sched, ggml_backe
     GGML_ASSERT(sched);
     sched->callback_copy = callback;
     sched->callback_copy_user_data = user_data;
+}
+
+bool ggml_backend_sched_enable_weight_prefetch(ggml_backend_sched_t sched) {
+    GGML_ASSERT(sched);
+    if (!sched->op_offload || sched->n_backends != 2 || sched->n_copies != 1 ||
+            !sched->fast_async_host_input[0] || sched->callback_copy || sched->callback_eval) {
+        return false;
+    }
+    auto * backend = sched->backends[0];
+    auto * dev = ggml_backend_get_device(backend);
+    auto * reg = ggml_backend_dev_backend_reg(dev);
+    if (!reg || strcmp(ggml_backend_reg_name(reg), "CUDA") != 0 ||
+            !backend->iface.event_wait || !backend->iface.event_record ||
+            sched->bufts[0] != ggml_backend_get_default_buffer_type(backend)) {
+        return false;
+    }
+    ggml_backend_dev_props props = {};
+    ggml_backend_dev_get_props(dev, &props);
+    if (!props.caps.events || !props.caps.host_buffer) {
+        return false;
+    }
+    sched->upload.host = ggml_backend_dev_host_buffer_type(dev);
+    return sched->upload.host != nullptr;
 }
 
 void ggml_backend_sched_set_realloc_callback(ggml_backend_sched_t sched, ggml_backend_sched_realloc_callback callback, void * user_data) {

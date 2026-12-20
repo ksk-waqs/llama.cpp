@@ -12,6 +12,11 @@
 #include <string>
 #include <vector>
 
+#ifdef _WIN32
+// Явно включается сервером для одной пары Glimmer и DFlash-2.
+LLAMA_API bool llama_glimmer_studio_init(llama_context * target, llama_context * draft);
+#endif
+
 //
 // llama architecture queries
 //

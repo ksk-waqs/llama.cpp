@@ -7,6 +7,9 @@
 #include "llama-mmap.h"
 #include "llama-cparams.h"
 #include "llama-model-loader.h"
+#ifdef _WIN32
+#include "llama-glimmer-studio.h"
+#endif
 
 #include "llama-kv-cache.h"
 #include "llama-kv-cache-iswa.h"
@@ -2164,19 +2167,14 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     }
 
     if (llama_supports_gpu_offload()) {
-        const int n_gpu = std::min(n_gpu_layers, n_layer_all);
-
-        int n_repeating = n_gpu;
+        int n_repeating = act_gpu_layers;
         if (n_repeating > 0) {
             LLAMA_LOG_INFO("%s: offloading output layer to GPU\n", __func__);
             n_repeating--;
         }
         LLAMA_LOG_INFO("%s: offloading %d repeating layers to GPU\n", __func__, n_repeating);
 
-        const int max_backend_supported_layers = n_layer_all + 1;
-        const int max_offloadable_layers       = n_layer_all + 1;
-
-        LLAMA_LOG_INFO("%s: offloaded %d/%d layers to GPU\n", __func__, std::min(n_gpu_layers, max_offloadable_layers), max_backend_supported_layers);
+        LLAMA_LOG_INFO("%s: offloaded %d/%d layers to GPU\n", __func__, act_gpu_layers, n_layer_all + 1);
     }
 
     // print memory requirements per buffer type
@@ -2207,6 +2205,13 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     }
 
     if (use_mmap_buffer) {
+#ifdef _WIN32
+        // Берём дескриптор исходного файла, пока он ещё открыт загрузчиком.
+        if (arch == LLM_ARCH_MUSE_GLIMMER && ml.files.size() == 1 && params.load_mode == LLAMA_LOAD_MODE_MMAP &&
+                params.lazy_mode == LLAMA_LAZY_MODE_ON && llama_glimmer_studio_requested()) {
+            glimmer_file = llama_glimmer_open(ml.files.front()->file_id());
+        }
+#endif
         for (size_t idx = 0; idx < ml.mappings.size(); idx++) {
             pimpl->mapping_paths.emplace_back(ml.files.at(idx)->path());
             pimpl->mappings.emplace_back(std::move(ml.mappings[idx]));

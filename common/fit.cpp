@@ -11,6 +11,7 @@
 #include <cassert>
 #include <stdexcept>
 #include <cinttypes>
+#include <cstdlib>
 #include <set>
 #include <string>
 #include <vector>
@@ -55,6 +56,15 @@ private:
     ggml_log_level min_level;
 };
 
+// Для оценки DFlash-2 нужны метаданные общих тензоров. Родитель живёт до удаления контекста драфтера.
+struct common_fit_parent {
+    const std::vector<std::string> & paths;
+    llama_model_params mparams;
+    const llama_context_params & cparams;
+    llama_model_ptr model;
+    llama_context_ptr ctx;
+};
+
 static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
         const std::vector<std::string> & paths_model,
         const llama_model_params * mparams,
@@ -64,21 +74,38 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
         uint32_t & hp_ngl_skip,
         uint32_t & hp_n_ctx_train,
         uint32_t & hp_n_expert,
-        ggml_log_level log_level) {
+        ggml_log_level log_level,
+        common_fit_parent * parent = nullptr) {
     common_fit_log_scope log_scope(log_level);
 
     llama_model_params mparams_copy = *mparams;
     mparams_copy.no_alloc  = true;
     mparams_copy.load_mode = LLAMA_LOAD_MODE_NONE;
 
-    llama_model * model = common_model_load(paths_model, mparams_copy);
+    llama_model_ptr model_owner(common_model_load(paths_model, mparams_copy));
+    llama_model * model = model_owner.get();
     if (model == nullptr) {
         throw std::runtime_error("failed to load model");
     }
 
-    llama_context * ctx = llama_init_from_model(model, *cparams);
+    auto ctx_params = *cparams;
+    if (parent && !ctx_params.ctx_other && llama_model_dflash_variant(model) == LLAMA_DFLASH_VARIANT_DFLASH2) {
+        parent->mparams.no_alloc  = true;
+        parent->mparams.load_mode = LLAMA_LOAD_MODE_NONE;
+        parent->model.reset(common_model_load(parent->paths, parent->mparams));
+        if (!parent->model) {
+            throw std::runtime_error("failed to load the target for draft memory fitting");
+        }
+        parent->ctx.reset(llama_init_from_model(parent->model.get(), parent->cparams));
+        if (!parent->ctx) {
+            throw std::runtime_error("failed to create the target context for draft memory fitting");
+        }
+        ctx_params.ctx_other = parent->ctx.get();
+    }
+
+    llama_context_ptr ctx_owner(llama_init_from_model(model, ctx_params));
+    llama_context * ctx = ctx_owner.get();
     if (ctx == nullptr) {
-        llama_model_free(model);
         throw std::runtime_error("failed to create llama_context from model");
     }
 
@@ -167,9 +194,6 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
     hp_n_expert    = llama_model_n_expert(model);
 
     common_memory_breakdown_print(ctx);
-
-    llama_free(ctx);
-    llama_model_free(model);
 
     return ret;
 }
@@ -297,15 +321,17 @@ static void common_params_fit_impl(
 
     dmds_t   dmds_extra;       // memory of the extra model, laid out on the devices of the main model
     uint32_t n_ctx_extra = 0;  // context that memory was measured at
+    bool glimmer_ffn = false;
 
     // the extra model competes for the same memory as the main model, add it to every measurement
     // its memory is measured again whenever the context it follows changes
-    auto add_extra_memory = [&](dmds_t & dmds) {
+    auto add_extra_memory = [&](dmds_t & dmds, const llama_model_params & target_params) {
         if (extra == nullptr) {
             return;
         }
 
         if (dmds_extra.empty() || n_ctx_extra != cparams->n_ctx) {
+            glimmer_ffn = false;
             std::vector<ggml_backend_dev_t> devs_extra;
             uint32_t ngl_extra = 0;
             uint32_t nsk_extra = 0;
@@ -319,8 +345,20 @@ static void common_params_fit_impl(
 
             dmds_t measured;
             try {
+                common_fit_parent parent{paths_model, target_params, *cparams, nullptr, nullptr};
                 measured = common_get_device_memory_data_impl(
-                    extra->paths_model, extra->mparams, extra->cparams, devs_extra, ngl_extra, nsk_extra, nct_extra, nex_extra, log_level);
+                    extra->paths_model, extra->mparams, extra->cparams, devs_extra,
+                    ngl_extra, nsk_extra, nct_extra, nex_extra, log_level,
+                    extra->shares_compute && !extra->shares_model ? &parent : nullptr);
+                if (parent.ctx) {
+                    LOG_INF("%s: measured draft memory with the target context\n", __func__);
+                    const char * opt = std::getenv("LLAMA_GLIMMER_FIT_FFN");
+                    char arch[64] = {};
+                    glimmer_ffn = opt && std::string(opt) == "1" &&
+                        llama_model_ftype(parent.model.get()) == LLAMA_FTYPE_MOSTLY_NVFP4 &&
+                        llama_model_meta_val_str(parent.model.get(), "general.architecture", arch, sizeof(arch)) > 0 &&
+                        std::string(arch) == "muse-glimmer";
+                }
             } catch (const std::runtime_error & e) {
                 // the extra model is optional, fit the main model alone rather than giving up
                 LOG_WRN("%s: failed to measure the memory of the extra model, fitting without it: %s\n", __func__, e.what());
@@ -380,7 +418,7 @@ static void common_params_fit_impl(
             dmds_full = common_get_device_memory_data_impl(paths_model, mparams, cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level);
         }
     }
-    add_extra_memory(dmds_full);
+    add_extra_memory(dmds_full, *mparams);
 
     const size_t nd = devs.size(); // number of devices
 
@@ -517,7 +555,7 @@ static void common_params_fit_impl(
                     int64_t sum_projected_used_min_ctx = 0;
                     cparams->n_ctx = n_ctx_min_total;
                     dmds_t dmds_min_ctx = common_get_device_memory_data_impl(paths_model, mparams, cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level);
-                    add_extra_memory(dmds_min_ctx);
+                    add_extra_memory(dmds_min_ctx, *mparams);
                     if (nd == 0) {
                         sum_projected_used_min_ctx = dmds_min_ctx.back().mb.total();
                     } else {
@@ -713,7 +751,7 @@ static void common_params_fit_impl(
 
         dmds_t dmd_nl = common_get_device_memory_data_impl(
             paths_model, &mparams_copy, cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level);
-        add_extra_memory(dmd_nl);
+        add_extra_memory(dmd_nl, mparams_copy);
 
         LOG_TRC("%s: memory for test allocation by device:\n", func_name);
         for (size_t id = 0; id < nd; id++) {
@@ -731,6 +769,65 @@ static void common_params_fit_impl(
         return ret;
     };
 
+    // На одной карте оставляем внимание и KV всех слоёв на GPU. У Glimmer 30B три
+    // равновеликих матрицы FFN на слой. Граф копий меняет размер рабочих буферов,
+    // поэтому оцениваем каждую пробную раскладку целиком, включая драфтер.
+    if (glimmer_ffn && nd == 1 && hp_ngl == 52 && hp_nex == 0 && hp_nsk == 0 &&
+            ntbo > hp_ngl && cparams->offload_kqv && cparams->op_offload) {
+        const int64_t budget = sum_free - margins[0];
+        const int n_mat = 3 * hp_ngl;
+        std::vector<llama_model_tensor_buft_override> trial(hp_ngl + 1);
+        auto assign = [&](int count, llama_model_tensor_buft_override * dst) {
+            // Между группами передач нужны вычисления на карте. Равномерно
+            // распределяем группы по глубине, сохраняя соседство матриц FFN.
+            const int groups = (count + 2) / 3;
+            int il = 0;
+            for (int left = count; left > 0; left -= 3, ++il) {
+                const int layer = (2 * il + 1) * hp_ngl / (2 * groups);
+                const auto keep = left >= 3 ? LAYER_FRACTION_ATTN : left == 2 ? LAYER_FRACTION_UP : LAYER_FRACTION_GATE;
+                dst[il] = {get_overflow_pattern(layer, keep), ggml_backend_cpu_buffer_type()};
+            }
+            dst[il] = {nullptr, nullptr};
+        };
+        auto measure = [&](int count) -> int64_t {
+            assign(count, trial.data());
+            auto probe = *mparams;
+            probe.n_gpu_layers = hp_ngl + 1;
+            probe.tensor_buft_overrides = trial.data();
+            auto dmds = common_get_device_memory_data_impl(
+                    paths_model, &probe, cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level);
+            add_extra_memory(dmds, probe);
+            return dmds[0].mb.total();
+        };
+
+        int lo = 0, hi = n_mat;
+        int64_t large = sum_projected_used, small = measure(hi);
+        if (small <= budget && large > budget) {
+            // lo превышает бюджет, hi укладывается. Интерполяция задаёт лишь
+            // следующую пробу. Итоговая раскладка всегда проверена измерением.
+            while (hi - lo > 1) {
+                const int64_t span = large - small;
+                const int step = int(((large - budget) * (hi - lo) + span - 1) / span);
+                const int mid = std::min(hi - 1, lo + step);
+                const int64_t used = measure(mid);
+                if (used > budget) {
+                    lo = mid;
+                    large = used;
+                } else {
+                    hi = mid;
+                    small = used;
+                }
+            }
+            assign(hi, tensor_buft_overrides);
+            mparams->n_gpu_layers = hp_ngl + 1;
+            mparams->tensor_buft_overrides = tensor_buft_overrides;
+            LOG_INF("%s: Glimmer FFN: %d/%d matrices on host, projected %" PRId64 " MiB on device, budget %" PRId64 " MiB\n",
+                    __func__, hi, n_mat, small/MiB, budget/MiB);
+            return;
+        }
+        LOG_WRN("%s: Glimmer FFN placement unavailable, fitting whole layers\n", __func__);
+    }
+
     int64_t global_surplus_cpu_moe = 0;
     if (hp_nex > 0) {
         const static std::string pattern_moe_all = "blk\\.\\d+\\.ffn_(up|down|gate_up|gate)_(ch|)exps"; // matches all MoE tensors
@@ -742,7 +839,7 @@ static void common_params_fit_impl(
         LOG_TRC("%s: getting device memory data with all MoE tensors moved to system memory:\n", __func__);
         dmds_t dmds_cpu_moe = common_get_device_memory_data_impl(
             paths_model, mparams, cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level);
-        add_extra_memory(dmds_cpu_moe);
+        add_extra_memory(dmds_cpu_moe, *mparams);
 
         for (size_t id = 0; id < nd; id++) {
             global_surplus_cpu_moe += dmds_cpu_moe[id].free;

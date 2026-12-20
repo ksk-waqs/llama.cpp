@@ -18,6 +18,9 @@
 #include "fit.h"
 #include "llama.h"
 #include "../../src/llama-ext.h" // staging API: llama_get_embeddings_pool_span
+#if defined(_WIN32)
+#include "../../src/llama-glimmer-studio.h"
+#endif
 #include "log.h"
 #include "sampling.h"
 #include "speculative.h"
@@ -74,7 +77,8 @@ static std::vector<llama_token> server_accept_replay(
         common_sampler * smpl,
         llama_context * ctx,
         const std::vector<int32_t> & idxs,
-        const llama_tokens & draft) {
+        const llama_tokens & draft,
+        bool ends_with_eog) {
     GGML_ASSERT(idxs.size() == draft.size() + 1);
 
     std::vector<llama_token> result;
@@ -87,9 +91,11 @@ static std::vector<llama_token> server_accept_replay(
         result.push_back(draft[i]);
     }
 
-    const llama_token id = common_sampler_sample(smpl, ctx, idxs[draft.size()]);
-    common_sampler_accept(smpl, id, true);
-    result.push_back(id);
+    if (!ends_with_eog) {
+        const llama_token id = common_sampler_sample(smpl, ctx, idxs[draft.size()]);
+        common_sampler_accept(smpl, id, true);
+        result.push_back(id);
+    }
 
     return result;
 }
@@ -1105,6 +1111,14 @@ static bool add_mtmd_chunk(const server_slot & slot, const mtmd_input_chunk * ch
 //
 
 struct server_context_impl {
+    bool only_dflash2() const {
+        // Парсер может оставить в начале списка none.
+        const auto & types = params_base.speculative.types;
+        return std::find(types.begin(), types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2) != types.end() &&
+                std::all_of(types.begin(), types.end(), [](auto type) {
+                    return type == COMMON_SPECULATIVE_TYPE_NONE || type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2;
+                });
+    }
     friend struct server_context;
 
 public:
@@ -1603,6 +1617,15 @@ private:
 
         slots.clear();
 
+#if defined(_WIN32)
+        // До первой проверки KV. Ограничение памяти допустимо только в отдельном дочернем процессе.
+        if (llama_glimmer_studio_requested() && (!std::getenv(SERVER_ENV_ROUTER_PORT) ||
+                !only_dflash2() || !has_draft || has_mmproj || params_base.n_parallel != 1 ||
+                params_base.warmup || params_base.fit_params || !llama_glimmer_studio_init(ctx_tgt, ctx_dft))) {
+            SRV_ERR("%s", "Glimmer studio requires a dedicated single-slot DFlash-2 worker with mapped weights\n");
+            return false;
+        }
+#endif
         ctx_tgt_seq_rm_type = common_context_can_seq_rm(ctx_tgt);
         if (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_NO) {
             SRV_WRN("%s", "speculative decoding not supported by this context\n");
@@ -1633,6 +1656,12 @@ private:
             }
         }
 
+#ifdef _WIN32
+        if (!spec && llama_glimmer_studio_requested()) {
+            SRV_ERR("%s", "Glimmer studio requires an initialized DFlash-2 context\n");
+            return false;
+        }
+#endif
         if (ctx_dft) {
             ctx_dft_seq_rm_type = common_context_can_seq_rm(ctx_dft);
         }
@@ -2398,7 +2427,7 @@ private:
         return true;
     }
 
-    bool process_token(completion_token_output & result, server_slot & slot) {
+    bool process_token(completion_token_output & result, server_slot & slot, bool last_in_batch = true) {
         // remember which tokens were sampled - used for repetition penalties during sampling
         const std::string token_str = result.text_to_send;
         slot.sampled = result.tok;
@@ -2448,8 +2477,9 @@ private:
             slot.has_next_token = true;
         }
 
-        // if context shifting is disabled, make sure that we don't run out of context
-        if (!params_base.ctx_shift && slot.prompt.n_tokens() + 1 >= slot.n_ctx) {
+        // В prompt уже записан весь принятый блок. Лимит контекста останавливает выдачу
+        // только после его последнего токена. Остальные условия проверяем на каждом шаге.
+        if (!params_base.ctx_shift && last_in_batch && slot.prompt.n_tokens() + 1 >= slot.n_ctx) {
             slot.truncated      = true;
             slot.stop           = STOP_TYPE_LIMIT_CONTEXT;
             slot.has_next_token = false;
@@ -4202,7 +4232,11 @@ private:
                             slot.spec_ckpt.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
                         }
 
-                        slot.spec_prompt = slot.prompt.tokens.get_text_tokens();
+                        // Во время draft() очередь допускает только чтение слота.
+                        const bool borrow = !slot.prompt.tokens.has_mtmd && only_dflash2();
+                        if (!borrow) {
+                            slot.spec_prompt = slot.prompt.tokens.get_text_tokens();
+                        }
 
                         const bool spec_reject = slot.use_spec_rejection();
 
@@ -4211,7 +4245,7 @@ private:
                             /* .n_max    = */ n_draft_max,
                             /* .pos0     = */ slot.prompt.tokens.pos_next(),
                             /* .id_last  = */ slot.sampled,
-                            /* .prompt   = */ &slot.spec_prompt,
+                            /* .prompt   = */ borrow ? &slot.prompt.tokens.get_tokens() : &slot.spec_prompt,
                             /* .result   = */ &slot.spec_draft,
                             /* .result_q = */ spec_reject ? &slot.spec_draft_q : nullptr,
                             /* .temp     = */ slot.task->params.sampling.temp,
@@ -5346,15 +5380,23 @@ private:
 
             // batch indices of the draft tokens, used to get the token probabilities below
             auto spec_i_batch = std::move(slot.spec_i_batch);
+            const auto & synth_probs = common_speculative_get_synth_probs(spec.get());
+            // При восстановлении последним в KV уже записан токен основной модели.
+            // После EOG нет дополнительного токена и не нужен второй откат к той же точке.
+            const bool replay_eog = slot.spec_is_replay && synth_probs.empty() &&
+                    llama_vocab_is_eog(vocab, slot.spec_draft.back());
 
             // verify and try to accept the draft
             {
-                common_sampler_ptr smpl_save(common_sampler_clone(slot.smpl.get()));
+                // Копия нужна только для отката к контрольной точке. Для RS снимок покрывает
+                // не более n_rs_seq + 1 токенов с учётом первого токена основного декодера.
+                const bool use_ckpt_tgt =
+                    ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
+                    (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && n_draft > llama_n_rs_seq(ctx_tgt));
+                common_sampler_ptr smpl_save(use_ckpt_tgt ? common_sampler_clone(slot.smpl.get()) : nullptr);
 
                 GGML_ASSERT(spec_i_batch.size() == n_draft + 1);
                 GGML_ASSERT(slot.spec_draft_q.empty() || (slot.spec_draft_q.size() == slot.spec_draft.size()));
-                const auto & synth_probs = common_speculative_get_synth_probs(spec.get());
-
                 // drafters that fill no distribution fall back here
                 const bool use_rejection = slot.use_spec_rejection() && !slot.spec_draft_q.empty();
 
@@ -5365,7 +5407,7 @@ private:
                             slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft,
                             synth_probs, slot.spec_synth_rng, slot.spec_is_replay);
                 } else if (slot.spec_is_replay) {
-                    accepted = server_accept_replay(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft);
+                    accepted = server_accept_replay(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft, replay_eog);
                 } else if (use_rejection) {
                     accepted = common_sampler_sample_and_accept_n_rejection(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft, slot.spec_draft_q);
                 } else {
@@ -5374,12 +5416,7 @@ private:
 
                 GGML_ASSERT(accepted.size() >= 1);
 
-                const uint32_t n_rollback = slot.spec_draft.size() + 1 - accepted.size();
-
-                // the recurrent snapshots are only guaranteed for batches of up to n_rs_seq + 1 tokens, so a longer draft uses its checkpoint
-                const bool use_ckpt_tgt =
-                    ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
-                    (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && n_draft > llama_n_rs_seq(ctx_tgt));
+                const uint32_t n_rollback = slot.spec_draft.size() + (replay_eog ? 0 : 1) - accepted.size();
 
                 // check for partial draft acceptance
                 if (n_rollback > 0) {
@@ -5423,7 +5460,7 @@ private:
             const auto ids = std::move(slot.spec_draft);
 
             size_t n_accepted = ids.size() - 1;
-            if (slot.spec_is_replay && n_accepted > 0) {
+            if (slot.spec_is_replay && !replay_eog && n_accepted > 0) {
                 n_accepted--;
             }
             slot.spec_is_replay = false;
@@ -5444,7 +5481,7 @@ private:
 
             // add accepted tokens to the prompt
             slot.prompt.tokens.keep_first(slot.prompt.n_tokens() - n_draft);
-            slot.prompt.tokens.insert({ids.begin(), ids.end() - 1});
+            slot.prompt.tokens.insert({ids.begin(), ids.end() - (replay_eog ? 0 : 1)});
 
             slot.sampled = ids.back(); // last accepted token
             SLT_DBG(slot, "add accepted tokens: sampled=%d, ids.size=%zu, n_draft=%zu\n", slot.sampled, ids.size(), n_draft);
@@ -5465,7 +5502,7 @@ private:
 
                 slot.stats.n_gen += 1;
 
-                if (!process_token(result, slot)) {
+                if (!process_token(result, slot, i + 1 == ids.size())) {
                     slot.print_timings();
                     send_final_response(slot);
                     slot.release();

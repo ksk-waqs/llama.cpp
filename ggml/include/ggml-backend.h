@@ -403,6 +403,10 @@ extern "C" {
     // Set a callback to be called when the inputs weights of a split are being copied
     GGML_API void                 ggml_backend_sched_set_copy_callback(ggml_backend_sched_t sched, ggml_backend_sched_copy_callback callback, void * user_data);
 
+    // До первого резервирования графа. Разрешает асинхронную загрузку неизменяемых
+    // весов NVFP4 из закреплённой памяти на одну CUDA-карту.
+    GGML_API bool                 ggml_backend_sched_enable_weight_prefetch(ggml_backend_sched_t sched);
+
     // Set a callback to be called when the compute buffers of a graph are being reallocated
     GGML_API void                 ggml_backend_sched_set_realloc_callback(ggml_backend_sched_t sched, ggml_backend_sched_realloc_callback callback, void * user_data);
 
