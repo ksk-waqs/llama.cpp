@@ -5,9 +5,9 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { pathToFileURL } from 'node:url';
 import { createServer } from 'node:net';
-import { allocation, checkCommit, checkPort, instanceKey, mappedBudget, memoryBudget, memoryWarning, ownsListener, ready, savedProfile, selectGPU, serverEnv, serviceSignal, stopService, tune, watchLoaded } from './run.mjs';
-import { profile, profileEnv, profiles, preset, ranking, verdict } from './profiles.mjs';
-import { accountPath, configure } from './pi.mjs';
+import { allocation, basaltInstanceKey, basaltReady, checkCommit, checkPort, getLoadedEdition, instanceKey, mappedBudget, memoryBudget, memoryWarning, minimumCommitMiB, ownsListener, readCvecEnabled, readEdition, ready, resolveListenerPid, restoreSlotCache, saveCvecEnabled, saveEdition, savedProfile, saveSlotCache, selectGPU, serverEnv, serviceSignal, setLoadedEdition, stopService, triggerAnswerNow, tune, watchBasaltLoaded, watchLoaded } from './run.mjs';
+import { anyProfile, basaltConfig, childPort, editionName, isBasaltProfile, isEdition, isSupportedFtype, profile, profileEnv, profiles, preset, ranking, verdict } from './profiles.mjs';
+import { accountPath, configure, legacyProvider } from './pi.mjs';
 
 const gpu = { name: 'NVIDIA GeForce RTX 5070 Ti' };
 test('Pi account directory matches the client for absolute paths and home aliases', () => {
@@ -280,13 +280,14 @@ test('совместный режим сохраняет профиль моде
     }
 });
 
-test('all candidates use 32K, the same GGUF and sampling; only baseline disables DFlash-2', () => {
+test('all candidates use their target context, GGUF and sampling; only baseline disables DFlash-2', () => {
     for (const name in profiles) {
+        const p = profile(name);
         const ini = preset(name, paths);
-        for (const v of ['model = C:/Test Models/NVFP4.gguf', 'ctx-size = 32768','parallel = 1',
+        for (const v of ['model = C:/Test Models/NVFP4.gguf', `ctx-size = ${p.context}`,'parallel = 1',
             name === 'studio' ? 'fit = off' : 'fit = on',
             'temp = 1.0','top-p = 0.95','top-k = 64','min-p = 0.0','flash-attn = on','jinja = true',
-            'reasoning-effort = high','cache-type-k = q8_0','cache-type-v = q8_0','cache-prompt = true',
+            'reasoning-effort = high',`cache-type-k = ${p.kv}`,`cache-type-v = ${p.kv}`,'cache-prompt = true',
             name === 'studio' ? 'load-mode = mmap' : 'load-mode = none','no-mmproj = true',
             'verbosity = 4','cors-origins = http://127.0.0.1:9931'])
             assert.ok(ini.split('\n').includes(v));
@@ -357,7 +358,7 @@ test('результат выше порога требует полной се�
 test('tuning recovers after OOM and a tool failure, keeps slower valid result', async () => {
     const logs = [];
     let saved;
-    const scores = { base:300, balanced:180, greedy:88, short:65, split:130, cpu:50 };
+    const scores = { base:300, espresso:0, balanced:180, greedy:88, short:65, split:130, cpu:50 };
     const chosen = await tune(gpu, async (name,runs) => {
         if (name === 'balanced') throw Error('mock OOM');
         return result(name,runs,scores[name],name === 'split' ? 'failed' : 'pass');
@@ -388,9 +389,9 @@ test('Pi setup preserves other providers and is idempotent; reject conflicts', a
     assert.equal(first, await readFile(file,'utf8'));
     const data = JSON.parse(first);
     assert.equal(data.providers.original.api, 'original');
-    assert.equal(data.providers['glimmer-local'].models[0].contextWindow,32768);
+    assert.equal(data.providers['glimmer-local'].models[0].contextWindow,131072);
     const settings = JSON.parse(await readFile(join(root,'settings.json')));
-    assert.equal(settings.compaction.modelOverrides['glimmer-local/glimmer-df'].reserveTokens,8192);
+    assert.equal(settings.compaction.modelOverrides['glimmer-local/glimmer-df'].reserveTokens,12288);
     await writeFile(file,'{"providers":{"glimmer-local":{}}}');
     await assert.rejects(configure(root), /unchanged/);
 });
@@ -439,4 +440,222 @@ test('compare confirmed medians of the two leading profiles', async () => {
     assert.equal(choice.name, 'greedy');
     assert.deepEqual(choice.settings, profile('greedy'));
     assert.equal(choice.decodeTps, 62);
+});
+
+test('edition persistence, preset LoRA standby option and live worker scale switching', async t => {
+    const dir = await mkdtemp(join(tmpdir(), 'glimmer-edition-'));
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    assert.equal(await readEdition(dir), 'standard');
+    assert.equal(await saveEdition('uncensored', dir), 'uncensored');
+    assert.equal(await readEdition(dir), 'uncensored');
+    assert.ok(isEdition('standard') && isEdition('UNCENSORED') && !isEdition('other'));
+    assert.throws(() => editionName('other'), /Unknown edition/);
+
+    const iniWithLora = preset('prefetch', { ...paths, lora: 'C:\\Models\\uncensored.gguf' });
+    assert.ok(iniWithLora.split('\n').includes('lora = C:/Models/uncensored.gguf'));
+
+    let scale = 0;
+    const posted = [];
+    const models = { data: [{ id: 'glimmer-df', status: { value: 'loaded', args: ['llama-server.exe', '--port', '58123'] } }] };
+    assert.equal(childPort(models, 'glimmer-df'), 58123);
+    const mockGet = async path => path === '/models' ? models : [{ id: 0, scale }];
+    const mockPost = async (portNumber, path, body) => {
+        posted.push({ portNumber, path, body });
+        scale = body[0].scale;
+        return { success: true };
+    };
+    assert.equal((await getLoadedEdition('glimmer-df', mockGet)).edition, 'standard');
+    assert.equal(await setLoadedEdition('uncensored', 'glimmer-df', mockGet, mockPost), 'uncensored');
+    assert.equal(posted.length, 1);
+    assert.deepEqual(posted[0], { portNumber: 58123, path: '/lora-adapters', body: [{ id: 0, scale: 1.1 }] });
+    assert.equal(await setLoadedEdition('uncensored', 'glimmer-df', mockGet, mockPost), 'uncensored');
+    assert.equal(posted.length, 1);
+    assert.equal(await setLoadedEdition('standard', 'glimmer-df', mockGet, mockPost), 'standard');
+    assert.equal(scale, 0);
+});
+
+test('espresso profile targets hybrid GGUF, enables lossless DFlash-2 speedups and lowers Windows commit requirement', () => {
+    const env = profileEnv('espresso', serverEnv('GPU-abc', { Path: 'win' }));
+    assert.equal(env.LLAMA_GLIMMER_FIT_FFN, '1');
+    assert.equal(env.LLAMA_GLIMMER_PREFETCH, '1');
+    assert.equal(env.LLAMA_DFLASH_SWA_BOUND, '1');
+    assert.equal(env.LLAMA_DFLASH_SWA_SKIP_PREFILL, '1');
+    assert.equal(env.LLAMA_DFLASH_DEFER_INJECT, '1');
+    assert.equal(env.LLAMA_DFLASH2_PROB_TEMP_SCALE, '0.85');
+    assert.equal(env.LLAMA_DFLASH2_PROB_TOP_P, '0.95');
+    assert.equal(env.LLAMA_DFLASH2_BELLMAN_GAMMA, '0.95');
+    assert.equal(minimumCommitMiB('espresso'), 16000);
+    assert.equal(minimumCommitMiB('lungo'), 16000);
+
+    const ini = preset('espresso', { ...paths, espresso: 'C:\\Models\\Espresso.gguf' });
+    assert.ok(ini.split('\n').includes('model = C:/Models/Espresso.gguf'));
+    assert.ok(ini.split('\n').includes('spec-draft-n-max = 15'));
+    assert.ok(ini.split('\n').includes('spec-draft-n-ubatch = 256'));
+
+    const lungoIni = preset('lungo', {
+        ...paths,
+        lungo: 'C:\\Models\\Lungo.gguf',
+        leanDraft: 'C:\\Models\\dflash-Lean.gguf',
+        mmproj: 'C:\\Models\\mmproj-Q4_K_M.gguf',
+    });
+    assert.ok(lungoIni.split('\n').includes('model = C:/Models/Lungo.gguf'));
+    assert.ok(lungoIni.split('\n').includes('spec-draft-model = C:/Models/dflash-Lean.gguf'));
+    assert.ok(lungoIni.split('\n').includes('mmproj = C:/Models/mmproj-Q4_K_M.gguf'));
+    assert.ok(lungoIni.split('\n').includes('mmproj-offload = false'));
+    assert.ok(!lungoIni.split('\n').includes('no-mmproj = true'));
+});
+
+test('Basalt Qwen4 Unbound profile, readiness, health watcher and Pi v1 migration', async t => {
+    assert.ok(isBasaltProfile('qwen4') && !isBasaltProfile('lungo'));
+    const q = anyProfile('qwen4');
+    assert.equal(q.alias, 'qwen4-unbound');
+    assert.equal(q.context, 262144);
+    assert.equal(minimumCommitMiB('qwen4'), 11264);
+
+    const cfg = JSON.parse(basaltConfig('qwen4', {
+        qwen4: 'C:\\Models\\Qwen4-Unbound.basalt',
+        expertProfile: 'C:\\Cache\\qwen4-experts.prof',
+        conversationCacheDir: 'C:\\Cache\\qwen4-conv',
+    }));
+    assert.equal(cfg.version, 2);
+    assert.equal(cfg.models[0].alias, 'qwen4-unbound');
+    assert.equal(cfg.models[0]['max-context'], 262144);
+    assert.equal(cfg.models[0].kv, 'nvfp4');
+    assert.equal(cfg.models[0]['ple-row-cache'], 65536);
+    assert.equal(cfg.models[0]['suffix-draft'], 6);
+    assert.equal(cfg.models[0].vision, 'dynamic');
+    assert.equal(cfg.models[0]['media-cache'], true);
+    assert.equal(cfg.models[0]['script-filter'], 'auto');
+    assert.equal(cfg.models[0]['answer-room'], 'auto');
+    assert.equal(cfg.models[0]['thinking-loop-tokens'], 256);
+    assert.equal(cfg.models[0]['expert-profile-save'], 'C:\\Cache\\qwen4-experts.prof');
+    assert.equal(cfg.models[0]['conversation-cache-disk-mib'], 4096);
+    assert.equal(cfg.models[0]['conversation-cache-dir'], 'C:\\Cache\\qwen4-conv');
+    assert.equal(cfg.models[0].temperature, 0.6);
+    assert.equal(cfg.models[0]['min-p'], 0.03);
+    assert.equal(cfg.models[0]['ram-reserve-mib'], 1536);
+    assert.equal(cfg.server.port, 9931);
+    assert.equal(cfg.server['thinking-temperature'], 0.85);
+    assert.equal(cfg.server['force-call-on-reopen'], true);
+
+    let step = 0;
+    const healthLoaded = { service: 'basalt', loaded: true, loading: false, model: 'qwen4-unbound', max_context: 262144 };
+    const props = await basaltReady('qwen4-unbound', () => true, async path => {
+        if (path === '/v1/status') return { startup: { state: 'ready', failed: [] } };
+        if (path === '/health') return ++step < 2 ? { ...healthLoaded, loaded: false, loading: true } : healthLoaded;
+        return { data: [{ id: 'qwen4-unbound', status: { value: 'loaded' } }] };
+    }, async () => {});
+    assert.equal(props.model_alias, 'qwen4-unbound');
+    assert.equal(props.default_generation_settings.n_ctx, 262144);
+
+    const key = basaltInstanceKey(healthLoaded, 4242);
+    assert.notEqual(key, basaltInstanceKey(healthLoaded, 4243));
+    await assert.rejects(watchBasaltLoaded('qwen4-unbound', 4242, key, () => true, () => {},
+        async () => ({ service: 'basalt', loaded: false, loading: false }), async () => {}), /process stopped/);
+
+    const sampleNetstat = '  TCP    127.0.0.1:9931         0.0.0.0:0              LISTENING       7788\r\n';
+    assert.equal(resolveListenerPid(7788, sampleNetstat, () => 0), 7788);
+    assert.equal(resolveListenerPid(7700, sampleNetstat, pid => (pid === 7788 ? 7700 : 0)), 7788);
+    assert.equal(resolveListenerPid(9999, sampleNetstat, pid => (pid === 7788 ? 7700 : 0)), 0);
+
+    const root = await mkdtemp(join(tmpdir(), 'glimmer-pi-v1-upgrade-'));
+    t.after(() => rm(root, { recursive: true, force: true }));
+    await writeFile(join(root, 'models.json'), JSON.stringify({ providers: { 'glimmer-local': legacyProvider() } }));
+    await writeFile(join(root, 'settings.json'), JSON.stringify({
+        compaction: { modelOverrides: { 'glimmer-local/glimmer-df': { reserveTokens: 8192, keepRecentTokens: 8192 } } },
+    }));
+    await configure(root, join(root, 'backups'));
+    const upgraded = JSON.parse(await readFile(join(root, 'models.json'), 'utf8'));
+    assert.deepEqual(upgraded.providers['glimmer-local'].models.map(m => m.id), ['glimmer-df', 'qwen4-unbound']);
+    assert.deepEqual(upgraded.providers['glimmer-local'].models[0].input, ['text', 'image']);
+    assert.equal(upgraded.providers['glimmer-local'].models[0].contextWindow, 131072);
+    const upgradedSettings = JSON.parse(await readFile(join(root, 'settings.json'), 'utf8'));
+    assert.equal(upgradedSettings.compaction.modelOverrides['glimmer-local/glimmer-df'].reserveTokens, 12288);
+    assert.equal(upgradedSettings.compaction.modelOverrides['glimmer-local/qwen4-unbound'].reserveTokens, 16384);
+});
+
+test('GSQ-RCO 128K and 256K profiles, IQ3_XXS ftype validation and 128K ready checks', async () => {
+    assert.equal(minimumCommitMiB('gsq'), 14000);
+    assert.equal(minimumCommitMiB('gsq256'), 14000);
+    assert.equal(minimumCommitMiB('gsq32'), 14000);
+    for (const ftype of ['NVFP4', '(guessed) NVFP4', 'IQ3_XXS', 'IQ3_XXS - 3.0625 bpw', 'mostly IQ3_XXS - 3.0625 bpw']) {
+        assert.ok(isSupportedFtype(ftype), ftype);
+    }
+    assert.ok(!isSupportedFtype('Q4_0') && !isSupportedFtype(''));
+
+    const gsqWeights = {
+        ...paths,
+        gsq: 'C:\\Models\\GSQ-RCO-IQ3_XXS.gguf',
+        leanDraft: 'C:\\Models\\dflash-Lean.gguf',
+        mmproj: 'C:\\Models\\mmproj-Q4_K_M.gguf',
+    };
+    const ini128 = preset('gsq', gsqWeights);
+    for (const line of [
+        'model = C:/Models/GSQ-RCO-IQ3_XXS.gguf',
+        'spec-draft-model = C:/Models/dflash-Lean.gguf',
+        'mmproj = C:/Models/mmproj-Q4_K_M.gguf',
+        'ctx-size = 131072',
+        'cache-type-k = q4_0',
+        'cache-type-v = q4_0',
+        'cache-ram = 8192',
+        'ctx-checkpoints = 6',
+    ]) {
+        assert.ok(ini128.split('\n').includes(line), line);
+    }
+    const ini256 = preset('gsq256', {
+        ...gsqWeights,
+        cvec: 'C:\\Models\\Partner-CVec.gguf',
+        slotCache: 'C:\\Cache\\slot-cache',
+    });
+    assert.ok(ini256.split('\n').includes('ctx-size = 262144'));
+    assert.ok(ini256.split('\n').includes('cache-type-k = q4_0'));
+    assert.ok(ini256.split('\n').includes('control-vector = C:/Models/Partner-CVec.gguf'));
+    assert.ok(ini256.split('\n').includes('slot-save-path = C:/Cache/slot-cache'));
+    assert.ok(!preset('studio', { ...gsqWeights, slotCache: 'C:\\Cache\\slot-cache' }).includes('slot-save-path'));
+
+    const props128 = await ready('glimmer-df', () => true, async path => path === '/models'
+        ? { data: [{ id: 'glimmer-df', status: { value: 'loaded' } }] }
+        : { default_generation_settings: { n_ctx: 131072 }, total_slots: 1, model_alias: 'glimmer-df', model_ftype: 'IQ3_XXS - 3.0625 bpw' },
+        async () => {}, 131072);
+    assert.equal(props128.default_generation_settings.n_ctx, 131072);
+});
+
+test('cvec persistence, slot-cache save/restore metadata guard and answer-now trigger', async t => {
+    const dir = await mkdtemp(join(tmpdir(), 'glimmer-p2-'));
+    t.after(() => rm(dir, { recursive: true, force: true }));
+
+    assert.equal(await readCvecEnabled(dir), true);
+    assert.equal(await saveCvecEnabled(false, dir), false);
+    assert.equal(await readCvecEnabled(dir), false);
+    assert.equal(await saveCvecEnabled(true, dir), true);
+    assert.equal(await readCvecEnabled(dir), true);
+
+    const slotDir = join(dir, 'slot-cache');
+    await mkdir(slotDir, { recursive: true });
+    const models = { data: [{ id: 'glimmer-df', status: { value: 'loaded', args: ['llama-server.exe', '--port', '59100'] } }] };
+    const calls = [];
+    const mockGet = async () => models;
+    const mockPost = async (portNumber, path, body) => {
+        calls.push({ portNumber, path, body });
+        if (path.includes('action=save')) await writeFile(join(slotDir, body.filename), 'SLOT');
+        return { ok: true };
+    };
+    const w = { ...paths, gsq: 'C:\\Models\\GSQ.gguf', cvec: 'C:\\Models\\CVec.gguf' };
+    assert.equal(await saveSlotCache('gsq', 'glimmer-df', slotDir, w, mockGet, mockPost), 'slot-gsq.bin');
+    assert.equal(await restoreSlotCache('gsq', 'glimmer-df', slotDir, w, mockGet, mockPost), true);
+    assert.equal(await restoreSlotCache('gsq', 'glimmer-df', slotDir, { ...w, cvec: '' }, mockGet, mockPost), false);
+    assert.equal(calls.length, 2);
+    assert.equal(calls[0].path, '/slots/0?action=save');
+    assert.equal(calls[1].path, '/slots/0?action=restore');
+
+    await mkdir(join(dir, 'glimmer-5070ti'), { recursive: true });
+    await writeFile(join(dir, 'glimmer-5070ti', 'active-qwen4-session.txt'), 'pi-sess-42\n');
+    const sent = [];
+    const mockApi = async (path, body) => { sent.push({ path, body }); return { object: 'answer_now', request_id: 'chatcmpl-1', state: 'thinking' }; };
+    await triggerAnswerNow(undefined, dir, mockApi);
+    await triggerAnswerNow('chatcmpl-99', dir, mockApi);
+    assert.deepEqual(sent, [
+        { path: '/v1/answer_now', body: { session_id: 'pi-sess-42' } },
+        { path: '/v1/answer_now', body: { request_id: 'chatcmpl-99' } },
+    ]);
 });

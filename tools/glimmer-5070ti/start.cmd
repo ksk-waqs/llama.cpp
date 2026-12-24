@@ -9,16 +9,31 @@ if /i "%~1"=="stop" (
     if errorlevel 1 goto fail
     goto done
 )
+if /i "%~1"=="standard" (
+    node.exe tools\glimmer-5070ti\run.mjs edition standard
+    if errorlevel 1 goto fail
+    goto done
+)
+if /i "%~1"=="uncensored" (
+    node.exe tools\glimmer-5070ti\run.mjs edition uncensored
+    if errorlevel 1 goto fail
+    goto done
+)
+if /i "%~1"=="edition" (
+    node.exe tools\glimmer-5070ti\run.mjs edition
+    if errorlevel 1 goto fail
+    goto done
+)
 if /i "%~1"=="verify" (
     node.exe tools\glimmer-5070ti\run.mjs verify
     if errorlevel 1 goto fail
     goto done
 )
 if not "%~1"=="" if /i not "%~1"=="tune" (
-    node.exe --input-type=module -e "import {profile} from './tools/glimmer-5070ti/profiles.mjs'; profile(process.argv[1])" -- "%~1" || goto usage
+    node.exe --input-type=module -e "import {anyProfile} from './tools/glimmer-5070ti/profiles.mjs'; anyProfile(process.argv[1])" -- "%~1" || goto usage
 )
 node.exe --input-type=module -e "import {findPi} from './tools/glimmer-5070ti/pi-test.mjs'; findPi()" || goto missing_pi
-if not exist "build-glimmer\bin\llama-server.exe" (
+if /i not "%~1"=="qwen4" if not exist "build-glimmer\bin\llama-server.exe" (
     call "tools\glimmer-5070ti\build.cmd"
     if errorlevel 1 goto fail
 )
@@ -41,7 +56,7 @@ popd
 exit /b 0
 
 :usage
-echo Usage: start.cmd [stop ^| verify ^| tune ^| profile] 1>&2
+echo Usage: start.cmd [stop ^| verify ^| tune ^| standard ^| uncensored ^| edition ^| profile] 1>&2
 goto fail
 
 :missing_node

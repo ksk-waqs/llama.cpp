@@ -9,7 +9,7 @@ import { delimiter, isAbsolute, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs, promisify } from 'node:util';
 
-const usage = 'node pi-test.mjs [--model glimmer-df|glimmer-base]';
+const usage = 'node pi-test.mjs [--model glimmer-df|glimmer-base|qwen4-unbound]';
 const exec = promisify(execFile);
 
 // При запуске все инструменты выключены. Это расширение включает только read и edit.
@@ -99,19 +99,33 @@ async function rpc(execution, model, baseUrl) {
 }
 
 export async function run(model, port = 9931) {
-    if (!['glimmer-df', 'glimmer-base'].includes(model)) throw Error(usage);
+    if (!['glimmer-df', 'glimmer-base', 'qwen4-unbound'].includes(model)) throw Error(usage);
     if (!Number.isInteger(port) || port < 1 || port > 65535) throw Error('Invalid loopback port');
     const [file, ...prefix] = findPi();
     const origin = 'http://127.0.0.1:' + port;
     const opts = { redirect: 'error', signal: AbortSignal.timeout(180000) };
-    const list = await fetch(origin + '/models', opts);
-    if (!list.ok || !(await list.json()).data?.some(m => m.id === model)) throw Error('Missing router preset ' + model);
-    const props = await fetch(origin + '/props?model=' + model, opts);
-    if (!props.ok) throw Error('Router could not load ' + model + ' (HTTP ' + props.status + ')');
-    const info = await props.json();
-    const contextWindow = info.default_generation_settings?.n_ctx;
-    if (contextWindow !== 32768 || info.total_slots !== 1 || info.model_alias !== model)
-        throw Error('Expected one 32768-token slot for ' + model);
+    let contextWindow;
+    if (model === 'qwen4-unbound') {
+        const healthRes = await fetch(origin + '/health', opts);
+        const health = healthRes.ok ? await healthRes.json() : null;
+        if (health?.service !== 'basalt' || health.loaded !== true || health.model !== model)
+            throw Error('Basalt could not confirm loaded ' + model);
+        const list = await fetch(origin + '/v1/models', opts);
+        if (!list.ok || !(await list.json()).data?.some(m => m.id === model))
+            throw Error('Missing Basalt model ' + model);
+        contextWindow = health.max_context;
+        if (!Number.isSafeInteger(contextWindow) || contextWindow < 32768)
+            throw Error('Invalid Basalt context window for ' + model);
+    } else {
+        const list = await fetch(origin + '/models', opts);
+        if (!list.ok || !(await list.json()).data?.some(m => m.id === model)) throw Error('Missing router preset ' + model);
+        const props = await fetch(origin + '/props?model=' + model, opts);
+        if (!props.ok) throw Error('Router could not load ' + model + ' (HTTP ' + props.status + ')');
+        const info = await props.json();
+        contextWindow = info.default_generation_settings?.n_ctx;
+        if (![32768, 131072, 262144].includes(contextWindow) || info.total_slots !== 1 || info.model_alias !== model)
+            throw Error('Expected one 32768-token slot (or 131072 / 262144) for ' + model);
+    }
 
     const cwd = await mkdtemp(join(tmpdir(), 'glimmer-pi-'));
     try {

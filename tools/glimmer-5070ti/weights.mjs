@@ -15,11 +15,68 @@ const target = {
   bytes: 16_358_746_144,
   sha256: '5d663ba8062efe86452504283ce17ade96e9696582b7a2e82a712dfb21308a24',
 };
+export const espressoTarget = {
+  repo: 'noMasGPUs/Muse-Glimmer-1.5-30B-CoffeyRoast-GGUF',
+  revision: '6ee49c9536c362a170cc77468a7e63b2ee35757c',
+  variable: 'GLIMMER_ESPRESSO_MODEL',
+  filename: 'Muse-Glimmer-1.5-30B-CoffeyRoast-Blackwell-NVFP4-Espresso.gguf',
+  bytes: 13_869_830_208,
+  sha256: '535aa8fef7976471f0df733fa3faeb5933318daf646bc75f33d72e417799cfd6',
+};
+export const lungoTarget = {
+  repo: 'noMasGPUs/Muse-Glimmer-1.5-30B-CoffeyRoast-GGUF',
+  revision: '6ee49c9536c362a170cc77468a7e63b2ee35757c',
+  variable: 'GLIMMER_LUNGO_MODEL',
+  filename: 'Muse-Glimmer-1.5-30B-CoffeyRoast-Blackwell-NVFP4-Lungo.gguf',
+  bytes: 14_169_912_288,
+  sha256: '41eb1b9c36e5dccb2c4c7f69c6d422dc5845f21d5dc1b189bd1fa1062712724e',
+};
+export const gsqTarget = {
+  repo: 'ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF',
+  revision: 'd332e319c585a31e6fc90b5631b93f625c5537e7',
+  variable: 'GLIMMER_GSQ_MODEL',
+  filename: 'Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS.gguf',
+  bytes: 12_627_774_976,
+  sha256: '744d7b43e7b256047920671588dc3e6ad6fb23b99f5cc68e512cfc856c620762',
+};
 const drafter = {
   variable: 'GLIMMER_DRAFT',
   filename: 'dflash/dflash-Muse-Glimmer-1.5-30B-NVFP4.gguf',
   bytes: 1_883_991_360,
   sha256: '65e1f9aae928b3555b774c087addcad58ec9190f06448288c18ca436d9314b31',
+};
+export const leanDrafter = {
+  repo: 'noMasGPUs/Muse-Glimmer-1.5-30B-CoffeyRoast-GGUF',
+  revision: '6ee49c9536c362a170cc77468a7e63b2ee35757c',
+  variable: 'GLIMMER_LEAN_DRAFT',
+  filename: 'dflash/dflash-Muse-Glimmer-1.5-30B-CoffeyRoast-NVFP4-Lean.gguf',
+  bytes: 1_626_199_360,
+  sha256: '6e919e184030ee1ab021c9abbba3ab34d76a26f0ae8470048b9a5bdfca560cd5',
+};
+export const visionProjector = {
+  repo: 'unsloth/Muse-Glimmer-1.5-30B-GGUF',
+  revision: '2f2d818a542e31d00203291df69713c8fbbf11bf',
+  variable: 'GLIMMER_MMPROJ',
+  filename: 'mmproj-Muse-Glimmer-1.5-30B-Q4_K_M.gguf',
+  bytes: 1_664_293_824,
+  sha256: '117d56155de6e58119cc05d29ec1a7a9870c27430ec519648c3323bd3179a629',
+};
+export const uncensored = {
+  repo: 'AtomicChat/Muse-Glimmer-1.5-30B-Uncensored-GGUF',
+  revision: '8ef2a4b676103e8541a885c86f28203a9b0e49d4',
+  variable: 'GLIMMER_LORA',
+  filename: 'Muse-Glimmer-1.5-30B-Uncensored-LoRA.gguf',
+  bytes: 8_624_800,
+  sha256: '1afe795017403bdf4c4477d555c5334e3a68da3682043f3b2a2dce2d677ef6b1',
+  scale: 1.1,
+};
+export const qwen4Basalt = {
+  repo: 'nokeepai/Qwen4-35B-A3B-Unbound-Basalt',
+  revision: '445376de1619eb0b7ee10474065b713c4a0f16e0',
+  variable: 'GLIMMER_QWEN4_BASALT',
+  filename: 'Qwen4-35B-A3B-Unbound-NVFP4.basalt',
+  bytes: 34_384_265_959,
+  sha256: '68ac06616b077ab8672b28d4c258fc2a2562acf55e62c54cfa10f2e6d1c8c2b8',
 };
 
 async function info(path) {
@@ -43,21 +100,23 @@ async function verify(path, spec, { optional = false, signal } = {}) {
 
 // Кэш Hugging Face только читаем. В Windows снимок может содержать файл вместо ссылки.
 async function* cached(spec, env) {
+  const specRepo = spec.repo || repo;
+  const specRevision = spec.revision || revision;
   const hubs = [
     env.LLAMA_CACHE, env.HF_HUB_CACHE, env.HUGGINGFACE_HUB_CACHE,
     env.HF_HOME && join(env.HF_HOME, 'hub'),
     join(env.XDG_CACHE_HOME || join(homedir(), '.cache'), 'huggingface', 'hub'),
   ];
-  const roots = new Set(hubs.filter(Boolean).map(hub => resolve(hub, 'models--' + repo.replace('/', '--'))));
+  const roots = new Set(hubs.filter(Boolean).map(hub => resolve(hub, 'models--' + specRepo.replace('/', '--'))));
   for (const root of roots) {
-    yield join(root, 'snapshots', revision, spec.filename);
+    yield join(root, 'snapshots', specRevision, spec.filename);
     yield join(root, 'blobs', spec.sha256);
   }
   for (const root of roots) {
     const snapshots = join(root, 'snapshots');
     if (!(await info(snapshots))?.isDirectory()) continue;
     for (const entry of await readdir(snapshots, { withFileTypes: true })) {
-      if (entry.isDirectory() && entry.name !== revision) yield join(snapshots, entry.name, spec.filename);
+      if (entry.isDirectory() && entry.name !== specRevision) yield join(snapshots, entry.name, spec.filename);
     }
   }
 }
@@ -105,6 +164,9 @@ export async function resolveWeight(spec, env = process.env, fetchFile = downloa
   }
 
   signal?.throwIfAborted();
+  if (env.GLIMMER_OFFLINE === '1') {
+    throw Error('Offline mode (GLIMMER_OFFLINE=1): missing local weight ' + spec.filename);
+  }
   await mkdir(dirname(path), { recursive: true });
   const partial = path + '.part';
   const lock = path + '.lock';
@@ -118,7 +180,9 @@ export async function resolveWeight(spec, env = process.env, fetchFile = downloa
     if (await info(path)) return await verify(path, spec, { signal });
     signal?.throwIfAborted();
     console.log('Downloading', spec.filename, 'to', partial);
-    await resume('https://huggingface.co/' + repo + '/resolve/' + revision + '/' + spec.filename, partial, spec.bytes, fetchFile);
+    const specRepo = spec.repo || repo;
+    const specRevision = spec.revision || revision;
+    await resume('https://huggingface.co/' + specRepo + '/resolve/' + specRevision + '/' + spec.filename, partial, spec.bytes, fetchFile);
     await verify(partial, spec, { signal });
     await rename(partial, path);
     return path;
@@ -128,10 +192,74 @@ export async function resolveWeight(spec, env = process.env, fetchFile = downloa
   }
 }
 
-export async function ensureWeights(signal) {
+export const partnerCvec = {
+  variable: 'GLIMMER_CVEC',
+  filename: 'Muse-Glimmer-1.5-30B-Partner-CVec.gguf',
+};
+
+export async function resolveOptionalCvec(env = process.env) {
+  const custom = env[partnerCvec.variable];
+  if (typeof custom === 'string' && /^(?:off|none|0|false)$/i.test(custom.trim())) return undefined;
+  const folder = env.GLIMMER_WEIGHTS || join(env.LOCALAPPDATA || join(homedir(), '.cache'), 'glimmer-5070ti', 'weights');
+  const candidate = custom ? resolve(custom) : resolve(folder, partnerCvec.filename);
+  const file = await info(candidate);
+  if (file?.isFile() && file.size > 0) return candidate;
+  if (custom) throw Error('Control vector not found at ' + candidate);
+  return undefined;
+}
+
+export async function ensureWeights(signal, mode = 'all') {
+  if (mode === 'qwen4') {
+    const qwen4 = await resolveWeight(qwen4Basalt, process.env, download, signal);
+    return { qwen4 };
+  }
+  if (mode === 'gsq') {
+    const gsq = await resolveWeight(gsqTarget, process.env, download, signal);
+    const leanDraft = await resolveWeight(leanDrafter, process.env, download, signal);
+    const mmproj = await resolveWeight(visionProjector, process.env, download, signal);
+    const lora = await resolveWeight(uncensored, process.env, download, signal);
+    const cvec = await resolveOptionalCvec(process.env);
+    return { model: gsq, gsq, draft: leanDraft, leanDraft, mmproj, lora, ...(cvec && { cvec }) };
+  }
+  if (mode === 'lungo') {
+    const lungo = await resolveWeight(lungoTarget, process.env, download, signal);
+    const leanDraft = await resolveWeight(leanDrafter, process.env, download, signal);
+    const mmproj = await resolveWeight(visionProjector, process.env, download, signal);
+    const lora = await resolveWeight(uncensored, process.env, download, signal);
+    const cvec = await resolveOptionalCvec(process.env);
+    return { model: lungo, lungo, draft: leanDraft, leanDraft, mmproj, lora, ...(cvec && { cvec }) };
+  }
+  if (mode === 'espresso') {
+    const espresso = await resolveWeight(espressoTarget, process.env, download, signal);
+    const leanDraft = await resolveWeight(leanDrafter, process.env, download, signal);
+    const mmproj = await resolveWeight(visionProjector, process.env, download, signal);
+    const lora = await resolveWeight(uncensored, process.env, download, signal);
+    const cvec = await resolveOptionalCvec(process.env);
+    return { model: espresso, espresso, draft: leanDraft, leanDraft, mmproj, lora, ...(cvec && { cvec }) };
+  }
+  if (mode === 'full') {
+    const model = await resolveWeight(target, process.env, download, signal);
+    const draft = await resolveWeight(drafter, process.env, download, signal);
+    const lora = await resolveWeight(uncensored, process.env, download, signal);
+    const cvec = await resolveOptionalCvec(process.env);
+    return { model, draft, lora, ...(cvec && { cvec }) };
+  }
   const model = await resolveWeight(target, process.env, download, signal);
+  const gsq = await resolveWeight(gsqTarget, process.env, download, signal);
   const draft = await resolveWeight(drafter, process.env, download, signal);
-  return { model, draft };
+  const leanDraft = await resolveWeight(leanDrafter, process.env, download, signal);
+  const mmproj = await resolveWeight(visionProjector, process.env, download, signal);
+  const lora = await resolveWeight(uncensored, process.env, download, signal);
+  const cvec = await resolveOptionalCvec(process.env);
+  return {
+    model,
+    gsq,
+    draft,
+    leanDraft,
+    mmproj,
+    lora,
+    ...(cvec && { cvec }),
+  };
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

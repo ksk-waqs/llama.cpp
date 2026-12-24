@@ -1,0 +1,316 @@
+import { createHash } from 'node:crypto';
+import { normalize, relative, resolve } from 'node:path';
+import { checkResult, codeFile, commandInfo, commandList, diff, editor, fingerprint, harmless, inspection, isInside, requestedCommands, revision, script } from './checks.mjs';
+
+const editRequest = /(?:^|[^\p{L}])(?:исправь|почини|поправь|реализуй|перепиши|внеси (?:правки|изменения)|добавь (?:в|тесты?|поддержку|кнопку|функцию)|измени (?:в|файл|код)|отредактируй|отрефактори|fix|implement|refactor|patch)(?![\p{L}\d])/iu;
+const checkRequest = /(?:запусти|прогони|выполни (?:тест|команд|провер|сборк|прогон)|протестируй|проверь (?:тест|сборк)|run (?:the )?(?:tests?|checks?|npm|node|cargo|pytest))/iu;
+const noEdit = /(?:только (?:для )?чтени[ея]|только анализ|без (?:изменений|правок)(?:[.,!\s]*$|[.,!]| в (?:файлах|коде|проекте))|(?:ничего|файлы|код) не (?:меняй|исправляй|редактируй|трогай)|не (?:меняй|редактируй|трогай) (?:файлы|код)(?: проекта)?(?=$|[.,;!?\n])|read[- ]only|do not (?:change|edit|modify) (?:files|code|anything))/iu;
+const noRun = /(?:(?:не (?:запускай|выполняй|прогоняй)|без запуска|do not run)(?=$|[,.!;\n]| (?:провер|тест|команд|сборк|ничего|tests?|checks?|npm|pnpm|node|cargo|pytest|python))|(?:запускать|гонять) не (?:надо|нужно)|без (?:проверок|тестов)|skip tests)/iu;
+const question = /^(?:как |что |почему |зачем |расскажи|объясни|переведи|напиши (?:пример|текст|письмо)|how |what |explain )/iu;
+const follow = /^(?:продолж[аи]|доделай|повтори|теперь |ещ[её] |заодно |вернись |да[,.! ]|исправь это|continue|resume|try again|also )/iu;
+
+const explorer = name => ['read', 'ls', 'find', 'grep', 'glob'].includes(name);
+export const type = 'glimmer.task.v1';
+export const repair = 'glimmer.recheck.v1';
+export const textOf = message => typeof message?.content === 'string' ? message.content :
+    (message?.content ?? []).filter(item => item.type === 'text').map(item => item.text).join('\n');
+
+const emptyTarget = () => ({
+    readonly: false, change: false, skip: false, run: false,
+    diff: false, addTests: false, commands: [], before: false, tests: false, build: false,
+});
+
+// Служебные уведомления и почта воркеров Orca цитируют названия задач,
+// но сами по себе не требуют от получателя прямых правок файлов.
+function stripOrcaMail(raw) {
+    const trimmed = raw.trim();
+    if (/^\[Orca:\s/u.test(trimmed) || /^──── From:\s[^\n]+────/u.test(trimmed)) return '';
+    return raw;
+}
+
+// Требования к инструментам относятся к поручению, а не к цитате
+// для редактуры, вопросу или прямо исключённому действию.
+function plan(raw) {
+    const cleaned = stripOrcaMail(raw);
+    if (!cleaned) return emptyTarget();
+    raw = cleaned;
+    const header = raw.split(/[:«\n]/u, 1)[0];
+    const inChat = /(?:текст|фраз[уы]|сообщени[ея]|абзац|опечатк|в чате|в ответе)/iu.test(header) &&
+        /(?:эт(?:от|у|ой|ом|о)|в чате|в ответе|[:«\n])/iu.test(raw) &&
+        !/(?:файл|проект|репозитори|исходник|[\p{L}\d_-]+\.[a-z]{1,8}\b)/iu.test(header);
+    const body = raw.split(/(?<=[?!.])\s+|\n/u).filter(line => !question.test(line.trim())).join('\n');
+    const ordinary = !body || (inChat && editRequest.test(header));
+    const readonly = noEdit.test(raw);
+    const prompt = body.split(/[,;!\n]|\s+(?:и|но|а|затем)\s+(?=запусти|выполни|прогони|run )/iu)
+        .map(part => part.replace(/(?:не (?:запускай|выполняй|прогоняй)|do not run).*/iu, ''))
+        .join('\n');
+    const change = !ordinary && !readonly && editRequest.test(prompt);
+    const commands = requestedCommands(prompt);
+    const explicitRun = checkRequest.test(prompt) || (commands.length > 0 && /выполни/iu.test(prompt));
+    const skip = noRun.test(raw) && !explicitRun;
+    const intent = commands.reduce((text, cmd) => text.replaceAll(cmd, ' '), prompt);
+    const run = !ordinary && !skip && (explicitRun || (change && commands.length > 0));
+    return {
+        readonly, change, skip, run,
+        diff: !ordinary && /(?:покажи|сверь|выполни|проверь|посмотри|show|review) (?:итоговый )?[\x60«]?(?:git )?(?:diff|дифф)(?![\p{L}-])/iu.test(prompt),
+        addTests: change && /(?:добавь|допиши|напиши|создай|add) (?:(?!и |запусти|прогони|run )[\p{L}\d-]+ ){0,5}(?:тест|регрессионн|tests?)/iu.test(intent),
+        commands: run ? commands : [],
+        before: run && /(?:до (?:и после|правок|исправлени[яй]|изменени[яй])|перед (?:правк|изменени)|before and after)/iu.test(prompt),
+        tests: run && (commands.some(cmd => commandInfo(cmd)?.tests) || /(?:тест|\btests?\b)/iu.test(intent)),
+        build: run && (commands.some(cmd => commandInfo(cmd)?.build) || /(?:сборк|\bbuild\b)/iu.test(intent)),
+    };
+}
+
+export function begin(message, previous, steering = false, options = {}) {
+    const prompt = textOf(message).trim();
+    const noTools = Boolean(options.noTools);
+    const coordinator = Boolean(options.coordinator || previous?.coordinator);
+    const resume = !noTools && previous && !previous.done && (steering || follow.test(prompt));
+    const target = noTools || coordinator ? emptyTarget() : plan(prompt);
+    const task = resume ? structuredClone(previous) : {
+        requests: [], files: [], checks: [], changed: false, edits: 0, actions: 0, errors: [],
+        before: [], revision: 0, attempts: 0, failures: 0, recentCalls: [], loopWarning: null,
+    };
+    if (resume && !coordinator) {
+        const old = previous.target;
+        target.readonly ||= old.readonly && !target.change;
+        target.change ||= old.change && !target.readonly;
+        if (target.run) {
+            task.ran = false;
+            task.revision++;
+        }
+        target.skip ||= old.skip && !target.run;
+        target.run ||= old.run && !target.skip;
+        target.before ||= old.before;
+        target.diff ||= old.diff;
+        target.addTests ||= old.addTests;
+        target.tests ||= old.tests;
+        target.build ||= old.build;
+        if (!target.skip) target.commands = [...new Set([...old.commands, ...target.commands])];
+        task.attempts = 0;
+        task.failures = 0;
+        task.recentCalls = [];
+        task.loopWarning = null;
+    } else if (resume && coordinator) {
+        task.attempts = 0;
+        task.failures = 0;
+        task.recentCalls = [];
+        task.loopWarning = null;
+    }
+    if (target.readonly && !task.target?.readonly) task.readonlyFrom = task.edits;
+    task.target = target;
+    if (noTools) task.noTools = true;
+    else delete task.noTools;
+    if (coordinator) task.coordinator = true;
+    task.requests.push(message.timestamp);
+    task.done = false;
+    return task;
+}
+
+export function restore(branch) {
+    for (let i = branch.length - 1; i >= 0; i--) {
+        const entry = branch[i];
+        if (entry.type === 'custom' && entry.customType === type) return structuredClone(entry.data);
+        if (entry.type === 'message' && entry.message.role === 'user') break;
+    }
+}
+
+export function startCall(task, cwd, name, input) {
+    if (editor(name)) return { file: fingerprint(cwd, input.path) };
+    if (script(name) && (commandList(input.command).length || diff(input.command))) return { tree: revision(cwd, task.files), version: task.revision };
+    return {};
+}
+
+function failed(task, kind, name) {
+    task.failures++;
+    task.errors = [...task.errors.filter(x => x.kind !== kind || x.name !== name), { kind, name }].slice(-8);
+}
+
+// Хэшируем вызов вместе с ревизией файлов: повтор провала после правки — обычная
+// отладка, а повтор того же сбоя на неизменённых файлах — зацикливание.
+function trackCall(task, name, input, key, failedCall) {
+    task.recentCalls ??= [];
+    if (!failedCall) {
+        task.loopWarning = null;
+        return;
+    }
+    let serialized = '';
+    try {
+        const entries = input && typeof input === 'object' ? Object.entries(input).sort(([a], [b]) => a.localeCompare(b)) : [];
+        serialized = JSON.stringify(entries).slice(0, 1024);
+    } catch {
+        serialized = String(key);
+    }
+    const sig = createHash('sha256').update(`${task.edits}|${name}|${serialized}`).digest('hex').slice(0, 16);
+    const label = key && key !== name ? `${name}: ${key}` : name;
+    task.recentCalls = [...task.recentCalls, { sig, label }].slice(-6);
+    const sameCount = task.recentCalls.filter(item => item.sig === sig).length;
+    task.loopWarning = sameCount >= 2 ? { sig, label, count: sameCount } : null;
+}
+
+export function record(task, cwd, event, prior = {}) {
+    const { toolName: name, input = {}, isError, structuredContent } = event;
+    const path = typeof input.path === 'string' ? input.path : '';
+    const commands = script(name) ? commandList(input.command) : [];
+    const key = commands.length === 1 ? commands[0].key : path ? normalize(path) : name;
+    const current = editor(name) && !isError ? fingerprint(cwd, path) : undefined;
+    if (editor(name) && !isError && Object.hasOwn(prior, 'file') && path && !isInside(cwd, path)) {
+        // Успешная запись временного файла вне проекта (например, в %TEMP%) не является
+        // ни правкой репозитория, ни ошибкой редактирования.
+        task.actions++;
+        trackCall(task, name, input, key, false);
+        return;
+    }
+    if (editor(name) && (!current || !Object.hasOwn(prior, 'file'))) {
+        failed(task, name, key);
+        trackCall(task, name, input, key, true);
+        return;
+    }
+    if (isError && !commands.length) {
+        if (explorer(name)) {
+            // Ошибка чтения/поиска (например, ENOENT при проверке пути) не должна
+            // навсегда блокировать завершение задачи, но учитывается в Anti-Loop Guard.
+            task.failures++;
+            trackCall(task, name, input, key, true);
+            return;
+        }
+        failed(task, name, key);
+        trackCall(task, name, input, key, true);
+        return;
+    }
+    task.actions++;
+    if (script(name) && structuredContent?.exit_code === 0 && !isError && !inspection(input.command)) task.ran = true;
+    task.errors = task.errors.filter(x => x.name !== key || (x.kind !== name && !(editor(name) && editor(x.kind))));
+    if (script(name) && diff(input.command) && structuredContent?.exit_code === 0) {
+        const tree = revision(cwd, task.files);
+        task.diff = prior.version === task.revision && tree && tree === prior.tree ? { tree, version: task.revision } : null;
+    }
+    if (commands.length) {
+        const result = checkResult(structuredContent, isError, commands.some(c => c.tests));
+        if (commands.length > 1 && !result.ok) {
+            // Для группы с ненулевым кодом неизвестно, где остановился запуск.
+            // Не записываем ошибку последней команды как результат каждой.
+            failed(task, name, key);
+            trackCall(task, name, input, key, true);
+            task.revision++;
+            return;
+        }
+        const tree = revision(cwd, task.files);
+        const stable = prior.version === task.revision && tree && tree === prior.tree;
+        for (const command of commands) {
+            const earlier = task.checks.find(x => x.key === command.key);
+            const baseline = earlier?.baseline ?? (!task.changed && stable && command.tests ? result.executed : undefined);
+            const data = command.tests ? result : { exit: result.exit, ok: result.ok, reason: result.reason };
+            const check = { ...command, ...data, baseline, tree: stable ? tree : null, version: task.revision };
+            if (!task.changed && result.exit !== null) {
+                const cmd = (command.dir ? 'cd ' + command.dir + ' && ' : '') + command.cmd;
+                if (!task.before.includes(cmd)) task.before.push(cmd);
+            }
+            task.checks = [...task.checks.filter(x => x.key !== command.key), check].slice(-32);
+        }
+        task.failures = result.ok ? 0 : task.failures + 1;
+        trackCall(task, name, input, key, !result.ok);
+        return;
+    }
+    task.failures = 0;
+    if (editor(name)) {
+        if (current === prior.file) {
+            trackCall(task, name, input, key, true);
+            return;
+        }
+        // Храним отпечаток до первой записи, в том числе при повторном обращении
+        // через другой вариант пути. История правок сама по себе не доказывает результат.
+        if (!task.files.some(file => relative(resolve(cwd, file), resolve(cwd, path)) === '')) {
+            task.originals ??= [];
+            task.originals[task.files.length] = prior.file;
+            task.files.push(path);
+        }
+        task.changed = true;
+        task.edits++;
+        task.revision++;
+        trackCall(task, name, input, key, false);
+    } else if (script(name) && !inspection(input.command)) {
+        const nonZero = Number.isSafeInteger(structuredContent?.exit_code) && structuredContent.exit_code !== 0;
+        trackCall(task, name, input, key, nonZero);
+        if (!harmless(input.command)) task.revision++;
+    } else {
+        trackCall(task, name, input, key, false);
+    }
+}
+
+function matches(check, command) {
+    const wanted = commandInfo(command);
+    return wanted && check && (!wanted.dir || wanted.dir === check.dir) && wanted.suite === check.suite;
+}
+
+export function requirements(task, cwd) {
+    const { target, checks, changed, files } = task;
+    const suites = checks.filter(x => x.tests);
+    if (target.readonly && task.edits > task.readonlyFrom) return { issue: 'нарушен запрос только для чтения', stop: true };
+    if (target.before && changed && (!task.before.length ||
+        target.commands.some(cmd => !task.before.some(actual => matches(commandInfo(actual), cmd))))) {
+        return { issue: 'нет запрошенного запуска до правок. Не откатывай изменения ради отчёта', stop: true };
+    }
+    const tree = revision(cwd, files);
+    const valid = check => check.ok && check.version === task.revision && tree && check.tree === tree;
+    const red = checks.filter(check => !check.ok).at(-1);
+    const missing = target.commands.filter(cmd => !checks.some(check => matches(check, cmd) && valid(check)));
+    const needCheck = !target.skip && (target.commands.length > 0 || target.tests || (changed && files.some(codeFile)));
+    let issue;
+    if (red) issue = red.key + ' — ' + red.reason +
+        (red.version !== task.revision || red.tree !== tree ? ' в предыдущей версии. Проверь текущие файлы' : '');
+    else if (missing.length) issue = 'нет успешного запуска на текущих файлах — ' + missing.join(', ');
+    else if (!target.skip && target.build && !checks.some(x => x.build && valid(x))) {
+        issue = 'нет подтверждённой сборки текущей версии';
+    } else if (needCheck && !checks.some(x => valid(x) && (!target.tests || x.tests))) {
+        issue = checks.length ? 'проверка устарела или не подтверждает требуемый тест' : 'нет проверки актуальной версии';
+    } else if (target.change && (!changed || !tree)) issue = 'нет подтверждённой правки';
+    else if (target.change && task.originals && tree === revision(cwd, files, task.originals)) {
+        issue = 'содержимое изменённых файлов вернулось к исходному, проверь результат';
+    } else if (target.addTests && suites.length === 1 && suites[0].baseline > 0 &&
+        suites[0].executed <= suites[0].baseline) issue = 'число выполненных тестов не выросло, проверь требование добавить проверки';
+    else if (target.diff && (!tree || task.diff?.tree !== tree || task.diff.version !== task.revision)) issue = 'нет запрошенного git diff после последней правки';
+    else if (task.errors.some(x => editor(x.kind))) issue = 'не удалось изменить файл';
+    else if (target.run && !task.ran) issue = 'нет подтверждённого запуска команды';
+    else if ((target.run || target.change) && !task.actions) issue = 'нет выполненных действий';
+    else if (task.errors.length && !checks.some(valid)) issue = 'есть неустранённая ошибка инструмента ' + task.errors.at(-1).kind;
+    if (issue) return { issue, stop: !!(red && (target.readonly || target.skip)) };
+    return {};
+}
+
+export function reviewing(task) {
+    if (!task || task.noTools) return false;
+    return Boolean(task.target.change || task.target.run || task.target.diff || task.changed || task.checks.length || task.errors.length);
+}
+
+export function decide(task, cwd, answer) {
+    const { issue, stop } = requirements(task, cwd);
+    if (!issue) {
+        if (!task.checks.some(check => check.ok && check.tests) &&
+            /(?:тесты (?:успешно )?(?:пройдены|прошли)|прошл[ио] (?:все )?\d+ тест|all tests passed)/iu.test(answer)) {
+            return { outcome: task.attempts < 2 ? 'retry' : 'blocked', issue: 'нет данных об успешных тестах. Исправь отчёт с учётом исходных ограничений' };
+        }
+        // Сверяем только однозначный итог одного набора. Частичный результат
+        // нескольких запусков нельзя автоматически сложить или приравнять к общему.
+        const suites = task.checks.filter(x => x.tests);
+        const suite = suites.length === 1 ? suites[0] : undefined;
+        const total = suite?.count;
+        if (suite?.tests && total < suite.total &&
+            /(?<!не )(?:все тесты (?:успешно )?(?:прошли|пройдены)|прошли все тесты|all tests passed)/iu.test(answer)) {
+            return { outcome: task.attempts < 2 ? 'retry' : 'blocked', issue: 'пройдены не все тесты, сверь пропуски с выводом' };
+        }
+        const claimed = /(?:прошл[ио] (?:все )?|успешно )(\d+) тест|(\d+) тест[а-я]* (?:успешно )?прошл|(\d+) tests? passed/iu.exec(answer);
+        if (claimed && total !== undefined && Number(claimed[1] ?? claimed[2] ?? claimed[3]) !== total) {
+            return { outcome: task.attempts < 2 ? 'retry' : 'blocked', issue: 'сверь отчёт с выводом, пройдено тестов — ' + total };
+        }
+        return { outcome: 'pass' };
+    }
+    const asks = /(?:можно ли|разреши|уточни|нужно (?:получить|разрешение)|нужен (?:доступ|файл)|пришли|предоставь|требуется (?:разрешение|подтверждение)|need (?:approval|permission))/iu.test(answer);
+    const negative = /(?:не (?:знаю|удалось|могу|вышло|пройд[ёе]н|выполнен|готов|заверш|прош|провер|исправ|запущ)|невозможн|отсутствует|заблокирован|завершил[а-я]* с ошибк|не хватает|не найден|неуспешн|провален|failed|blocked|unable to|cannot)/iu.test(answer);
+    const success = /(?<!не )(?<![\p{L}])(?:готово|успешно|задача (?:решена|завершена|выполнена)|вс[её] (?:работает|прошл|исправлено)|(?:тесты|проверки|сборка|при[её]мка) (?:про[шй]|зел[её]н)|all (?:done|passed)|completed successfully)/iu.test(answer);
+    if (!success && (asks || (negative && (stop || !task.target.change || task.attempts > 0)))) {
+        return { outcome: 'reported', issue };
+    }
+    if (stop || task.attempts >= 2) return { outcome: 'blocked', issue };
+    return { outcome: 'retry', issue };
+}

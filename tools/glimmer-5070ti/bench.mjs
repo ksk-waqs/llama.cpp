@@ -178,6 +178,7 @@ function format(s) {
 
 export async function benchmark({ model, runs, profile = 'both', seed = 101 }, {
     origin = ORIGIN, timeoutMs, log = console.log, checkpoint, checkWindow = false, warmupOnly = false, requireMetrics = false,
+    expectedContext = 32768,
 } = {}) {
     validate({ model, runs, profile, seed });
     const inputs = Object.entries(INPUTS).filter(([name]) => profile === 'both' || name === profile);
@@ -208,11 +209,11 @@ export async function benchmark({ model, runs, profile = 'both', seed = 101 }, {
 
     const props = await request('/props' + query);
     const context = props.default_generation_settings?.n_ctx;
-    if (context !== 32768 || props.total_slots !== 1) {
-        throw Error(`Expected one slot of exactly 32768 tokens. Server reported ${props.total_slots} slots of ${context}.`);
+    if (context !== expectedContext || props.total_slots !== 1) {
+        throw Error(`Expected one slot of exactly ${expectedContext} tokens. Server reported ${props.total_slots} slots of ${context}.`);
     }
-    if (props.model_alias !== model || !/^(?:\(guessed\) )?NVFP4$/.test(props.model_ftype))
-        throw Error(`Expected ${model} NVFP4, got ${props.model_alias} ${props.model_ftype}`);
+    if (props.model_alias !== model || !/^(?:(?:\(guessed\) )?NVFP4|(?:mostly )?IQ3_XXS(?: - [\d.]+ bpw)?)$/.test(props.model_ftype))
+        throw Error(`Expected ${model} NVFP4 or IQ3_XXS, got ${props.model_alias} ${props.model_ftype}`);
     if (requireMetrics && !props.endpoint_metrics) throw Error('Missing /metrics for a confirmation run.');
     if (!props.endpoint_metrics && !warmupOnly) log('Diagnostic only: /metrics unavailable.');
     const metrics = () => props.endpoint_metrics ? request('/metrics' + query) : null;
@@ -226,7 +227,8 @@ export async function benchmark({ model, runs, profile = 'both', seed = 101 }, {
     if (!warmupOnly) log(`${model} | slot ${context} | synthetic code | cold prompt cache | ${TARGET} generated tokens | EOS suppressed`);
     // Оставляем начало шаблона, задание и префикс ответа. Обрезаем середину уже после токенизации.
     // Токенизатор этой GGUF даёт лишь 30 769 токенов на 1800 записях с шаблоном High.
-    const events = Array.from({ length: warmupOnly ? 64 : 2048 }, (_, i) =>
+    const eventCount = warmupOnly ? 64 : (checkWindow && expectedContext > 32768 ? Math.ceil(expectedContext / 14) : 2048);
+    const events = Array.from({ length: eventCount }, (_, i) =>
         `{id:${(i * 7919) % 983}, ts:${i * 37}, value:${(i * i + 7) % 191}, kind:"${['add','remove','update'][i % 3]}"},`);
     const task = 'Example TypeScript event log excerpt (middle omitted):\n' + events.join('\n') +
         '\nImplement a typed event store with replay, bounded snapshots, deduplication, rollback and undo. Include tests for invalid updates, out-of-order events and boundaries. Explain tradeoffs.';

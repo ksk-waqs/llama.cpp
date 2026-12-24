@@ -3,6 +3,7 @@ import { spawn, execFileSync, spawnSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { createServer } from 'node:net';
+import { request as httpRequest } from 'node:http';
 import { createWriteStream, existsSync } from 'node:fs';
 import { mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
@@ -12,7 +13,7 @@ import { setTimeout as wait } from 'node:timers/promises';
 import { ensureWeights } from './weights.mjs';
 import { benchmark } from './bench.mjs';
 import { run as testPi } from './pi-test.mjs';
-import { profile, profileEnv, preset, ranking, verdict } from './profiles.mjs';
+import { anyProfile, basaltConfig, childPort, editionName, editions, isBasaltProfile, isEdition, isSupportedFtype, preset, profile, profileEnv, ranking, verdict } from './profiles.mjs';
 
 const dir = import.meta.dirname;
 const build = resolve(dir, '../../build-glimmer');
@@ -21,7 +22,7 @@ const work = join(build, 'glimmer');
 const choice = join(work, 'selected.json');
 const host = '127.0.0.1', port = 9931;
 const origin = 'http://' + host + ':' + port;
-const usage = 'node run.mjs tune | serve [profile] [--server path/to/llama-server.exe] | stop | verify';
+const usage = 'node run.mjs tune | serve [profile] [--server path/to/llama-server.exe] | edition [standard | uncensored] | cvec [on | off] | answer-now [request_id] | stop | verify';
 const timestamp = () => new Date().toISOString().replaceAll(':', '-');
 const current = () => !stopping;
 let stopping = false;
@@ -57,6 +58,7 @@ export function memoryBudget(devices, freeMiB, margin) {
 export const mappedReserveMiB = 8192;
 export const mappedMinimumMiB = 6000;
 export const studioMinimumMiB = Object.freeze({ commit: 11264, ram: 8192, vram: 8192 });
+export const qwen4MinimumMiB = Object.freeze({ commit: 11264, ram: 8192, vram: 7168 });
 
 export function mappedBudget(budget) {
     if (!Number.isFinite(budget?.commitFreeMiB) || !Number.isFinite(budget.ramFreeMiB)) {
@@ -92,6 +94,14 @@ export function windowsMemory() {
 // строит --fit по графу. Перенос весов в ОЗУ не освобождает лимит commit.
 export function memoryWarning(budget, name) {
     if (!Number.isFinite(budget?.commitFreeMiB) || !Number.isFinite(budget.ramFreeMiB)) return;
+    if (isBasaltProfile(name)) {
+        if (budget.commitFreeMiB < qwen4MinimumMiB.commit || budget.ramFreeMiB < qwen4MinimumMiB.ram ||
+                (Number.isFinite(budget.freeMiB) && budget.freeMiB < qwen4MinimumMiB.vram)) {
+            return 'Insufficient Windows memory for ' + name + '. Free MiB: RAM ' + budget.ramFreeMiB +
+                ', Windows commit ' + budget.commitFreeMiB + ', VRAM ' + budget.freeMiB + '.';
+        }
+        return;
+    }
     const p = profile(name);
     if (p.studio) {
         if (budget.commitFreeMiB < studioMinimumMiB.commit || budget.ramFreeMiB < studioMinimumMiB.ram ||
@@ -102,8 +112,8 @@ export function memoryWarning(budget, name) {
         return;
     }
     const deviceMiB = Math.max(0, budget.cudaFreeMiB - budget.fitTargetMiB);
-    const commitMiB = p.mapped ? deviceMiB + mappedReserveMiB : !p.draft ? 19500 : p.ffn ? 20000 : 23500;
-    const ramMiB = Math.max(0, (p.mapped ? 21000 : commitMiB) - deviceMiB);
+    const commitMiB = p.gsq ? 14800 : p.hybrid ? 17200 : p.mapped ? deviceMiB + mappedReserveMiB : !p.draft ? 19500 : p.ffn ? 20000 : 23500;
+    const ramMiB = Math.max(p.hybrid ? 3072 : 0, (p.gsq ? 15400 : p.hybrid ? 17800 : p.mapped ? 21000 : commitMiB) - deviceMiB);
     if (budget.commitFreeMiB < commitMiB || budget.ramFreeMiB < ramMiB) {
         return 'Low Windows memory for ' + name + '. Free / estimated MiB: RAM ' +
             budget.ramFreeMiB + ' / ' + ramMiB + ', commit ' + budget.commitFreeMiB + ' / ' + commitMiB +
@@ -115,8 +125,11 @@ export function memoryWarning(budget, name) {
 // Суммы тензоров двух зафиксированных GGUF в МиБ, без метаданных и ленивого входа.
 // Ещё около 3 ГиБ с DFlash-2 заняли контексты, рабочие буферы и сам сервер.
 export function minimumCommitMiB(name) {
+    if (isBasaltProfile(name)) return qwen4MinimumMiB.commit;
     const p = profile(name);
     if (p.studio) return studioMinimumMiB.commit;
+    if (p.gsq) return 10200 + (p.draft ? 1600 + 2200 : 1500);
+    if (p.hybrid) return 11860 + (p.draft ? 1705 + 2435 : 1640);
     const weightsMiB = (p.lazy ? 14226 : 15589) + (p.draft ? 1785 : 0);
     return p.mapped ? mappedMinimumMiB + mappedReserveMiB : weightsMiB + (p.draft ? 3072 : 2048);
 }
@@ -193,10 +206,119 @@ export function ownsListener(pid, table, number = port) {
     });
 }
 
+// На Windows .venv\Scripts\python.exe (venvlauncher) запускает дочерний python.exe, который и держит сокет.
+export function resolveListenerPid(rootPid, table, parentOf, number = port) {
+    if (!Number.isSafeInteger(rootPid) || rootPid <= 0) return 0;
+    if (table === undefined) {
+        try {
+            table = execFileSync(join(process.env.SystemRoot, 'System32', 'netstat.exe'), ['-ano', '-p', 'tcp'],
+                { windowsHide: true, timeout: 5000, encoding: 'utf8', maxBuffer: 8 * 1024 * 1024 });
+        } catch { return 0; }
+    }
+    let found = 0;
+    for (const line of table.split(/\r?\n/)) {
+        const cells = line.trim().split(/\s+/);
+        if (cells[0] === 'TCP' && cells[1] === host + ':' + number && cells[2] === '0.0.0.0:0') {
+            const candidate = Number(cells.at(-1));
+            if (candidate === rootPid) return rootPid;
+            if (Number.isSafeInteger(candidate) && candidate > 0) found = candidate;
+        }
+    }
+    if (!found) return 0;
+    if (parentOf === undefined) {
+        parentOf = pid => {
+            try {
+                const ps = join(process.env.SystemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+                const out = execFileSync(ps, ['-NoProfile', '-NonInteractive', '-Command',
+                    `(Get-CimInstance Win32_Process -Filter "ProcessId=${pid}" -Property ParentProcessId -ErrorAction Stop).ParentProcessId`],
+                    { windowsHide: true, timeout: 5000, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+                const ppid = Number(out);
+                return Number.isSafeInteger(ppid) && ppid > 0 ? ppid : 0;
+            } catch { return 0; }
+        };
+    }
+    let cur = found;
+    for (let depth = 0; depth < 3 && cur > 0; ++depth) {
+        const ppid = parentOf(cur);
+        if (ppid === rootPid) return found;
+        cur = ppid;
+    }
+    return 0;
+}
+
 async function save(path, data) {
     const tmp = path + '.' + process.pid + '.tmp';
     await writeFile(tmp, JSON.stringify(data, null, 2) + '\n');
     await rename(tmp, path);
+}
+
+export async function readEdition(directory = work) {
+    let raw;
+    try { raw = await readFile(join(directory, 'edition.json'), 'utf8'); }
+    catch (e) { if (e.code === 'ENOENT') return 'standard'; throw e; }
+    return editionName(JSON.parse(raw)?.edition);
+}
+
+export async function saveEdition(value, directory = work) {
+    const edition = editionName(value);
+    await mkdir(directory, { recursive: true });
+    await save(join(directory, 'edition.json'), { edition });
+    return edition;
+}
+
+export async function getLoadedEdition(alias = 'glimmer-df', get = api) {
+    const adapters = await get('/lora-adapters?model=' + encodeURIComponent(alias));
+    if (!Array.isArray(adapters) || !adapters.length) {
+        return { edition: 'standard', available: false, id: 0, scale: 0 };
+    }
+    const first = adapters[0];
+    const id = Number(first?.id ?? 0);
+    const scale = Number(first?.scale ?? 0);
+    if (!Number.isSafeInteger(id) || id < 0 || !Number.isFinite(scale)) {
+        throw Error('Invalid LoRA adapter state for ' + alias);
+    }
+    return { edition: Math.abs(scale) > 0.01 ? 'uncensored' : 'standard', available: true, id, scale };
+}
+
+function postWorker(portNumber, path, body, timeout = 10000) {
+    const payload = Buffer.from(JSON.stringify(body), 'utf8');
+    return new Promise((accept, reject) => {
+        const req = httpRequest({
+            host, port: portNumber, path, method: 'POST', timeout,
+            headers: { 'Content-Type': 'application/json', 'Content-Length': payload.length },
+        }, res => {
+            const chunks = [];
+            res.on('data', c => chunks.push(c));
+            res.on('end', () => {
+                const text = Buffer.concat(chunks).toString('utf8');
+                if (res.statusCode < 200 || res.statusCode >= 300) {
+                    reject(Error(path + ': HTTP ' + res.statusCode + (text ? ' ' + text : '')));
+                    return;
+                }
+                try { accept(text ? JSON.parse(text) : {}); }
+                catch (e) { reject(e); }
+            });
+        });
+        req.on('timeout', () => req.destroy(Error(path + ': timeout')));
+        req.on('error', reject);
+        req.end(payload);
+    });
+}
+
+export async function setLoadedEdition(value, alias = 'glimmer-df', get = api, post = postWorker) {
+    const edition = editionName(value);
+    const state = await getLoadedEdition(alias, get);
+    if (!state.available) {
+        if (edition === 'standard') return 'standard';
+        throw Error('Uncensored adapter is not loaded in this server instance. Restart Glimmer once.');
+    }
+    const targetScale = editions[edition];
+    if (state.edition === edition && Math.abs(state.scale - targetScale) < 0.01) return edition;
+    const workerPort = childPort(await get('/models'), alias);
+    await post(workerPort, '/lora-adapters', [{ id: state.id, scale: targetScale }]);
+    const updated = await getLoadedEdition(alias, get);
+    if (updated.edition !== edition) throw Error('Could not confirm edition switch to ' + edition);
+    return edition;
 }
 
 // Файл с одноразовым именем адресован только этому запуску. Номер процесса из файла не используется.
@@ -303,7 +425,7 @@ async function api(path, body, timeout = 5000) {
     return r.json();
 }
 
-export async function ready(alias, alive, get = api, pause = wait) {
+export async function ready(alias, alive, get = api, pause = wait, expectedContext = 32768) {
     const until = Date.now() + 300000;
     while (current() && alive() && Date.now() < until) {
         const info = await get('/models').catch(() => null);
@@ -311,8 +433,8 @@ export async function ready(alias, alive, get = api, pause = wait) {
         if (entry?.status?.failed) throw Error('Model failed to load. See the server log for VRAM or GGUF errors.');
         if (entry?.status?.value === 'loaded') {
             const props = await get('/props?model=' + alias);
-            if (props.default_generation_settings?.n_ctx !== 32768 || props.total_slots !== 1 || props.model_alias !== alias)
-                throw Error('Expected one 32768-token slot for ' + alias);
+            if (props.default_generation_settings?.n_ctx !== expectedContext || props.total_slots !== 1 || props.model_alias !== alias)
+                throw Error('Expected one ' + expectedContext + '-token slot for ' + alias);
             return { model_alias: props.model_alias, model_ftype: props.model_ftype, total_slots: props.total_slots,
                 default_generation_settings: { n_ctx: props.default_generation_settings.n_ctx } };
         }
@@ -321,9 +443,159 @@ export async function ready(alias, alive, get = api, pause = wait) {
     throw Error('Router exited or startup timed out. Inspect the log.');
 }
 
+export function basaltInstanceKey(health, pid) {
+    if (health?.service !== 'basalt' || health?.loaded !== true || !health?.model) {
+        throw Error('Cannot confirm the loaded Basalt instance');
+    }
+    return createHash('sha256').update(JSON.stringify({
+        service: 'basalt', model: health.model, max_context: health.max_context, pid,
+    })).digest('hex');
+}
+
+export async function basaltReady(alias, alive, get = api, pause = wait) {
+    const until = Date.now() + 300000;
+    while (current() && alive() && Date.now() < until) {
+        const status = await get('/v1/status').catch(() => null);
+        if (Array.isArray(status?.startup?.failed) && status.startup.failed.length) {
+            throw Error('Basalt failed to load ' + alias + ': ' + JSON.stringify(status.startup.failed));
+        }
+        const health = await get('/health').catch(() => null);
+        if (health?.service === 'basalt' && health.loaded === true && health.model === alias) {
+            const models = await get('/v1/models');
+            const entry = models?.data?.find(row => row.id === alias);
+            if (entry?.status?.value !== 'loaded') throw Error('Expected loaded status for ' + alias);
+            return {
+                model_alias: alias, model_ftype: 'BASALT_NVFP4', total_slots: 1,
+                default_generation_settings: { n_ctx: health.max_context },
+            };
+        }
+        await pause(500);
+    }
+    throw Error('Basalt exited or startup timed out. Inspect the log.');
+}
+
+export async function watchBasaltLoaded(alias, pid, key, active, notify, get = api, pause = wait) {
+    let missed = 0, available = true, tick = 0;
+    while (active()) {
+        await pause(500);
+        if (++tick < 20 || !active()) continue;
+        tick = 0;
+        const health = await get('/health', undefined, 3000).catch(() => null);
+        if (!active()) break;
+        if (health?.service === 'basalt' && health.loaded === false && !health.loading) {
+            throw Error('Basalt model process stopped: ' + alias);
+        }
+        if (health?.service === 'basalt' && health.loaded === true && health.model === alias) {
+            if (basaltInstanceKey(health, pid) !== key) throw Error('Basalt model instance changed: ' + alias);
+            missed = 0;
+            if (!available) notify(true);
+            available = true;
+        } else if (++missed >= 2 && available) {
+            notify(false);
+            available = false;
+        }
+    }
+}
+
+export async function runBasaltServer(name, context) {
+    context.signal?.throwIfAborted();
+    const p = anyProfile(name);
+    const { alias } = p;
+    const basaltRoot = context.basaltRoot ?? resolve(dir, '../../../local/basalt');
+    const basaltExe = join(basaltRoot, 'bin', 'basalt.exe');
+    const basaltPython = join(basaltRoot, '.venv', 'Scripts', 'python.exe');
+    if (!existsSync(basaltExe) || !existsSync(basaltPython)) {
+        throw Error('Basalt runtime missing in local\\basalt. Check installation.');
+    }
+    await checkPort();
+    const file = join(context.folder, name + '-' + timestamp());
+    const budget = { ...windowsMemory(), freeMiB: device().gpu.initialFreeMiB };
+    console.log('Memory before loading Basalt:', budget);
+    const warning = memoryWarning(budget, name);
+    if (warning) console.warn(warning);
+    checkCommit(budget, name);
+    const configPath = file + '.basalt.json';
+    const expertProfile = join(work, 'qwen4-experts.prof');
+    const conversationCacheDir = join(work, 'qwen4-conv-cache');
+    await mkdir(conversationCacheDir, { recursive: true });
+    await writeFile(configPath, basaltConfig(name, { expertProfile, conversationCacheDir, ...context.weights }, { host, port, origin }));
+    const log = createWriteStream(file + '.log', { flags: 'wx' });
+    await once(log, 'open');
+    console.log('\n' + name + ' | ' + alias + ' | Basalt | log ' + file + '.log');
+    if (context.signal?.aborted) {
+        log.end();
+        context.signal.throwIfAborted();
+    }
+    context.onStage?.('loading', { name });
+    const child = spawn(basaltPython, ['-m', 'serve.server', '--config', configPath, '--engine-bin', basaltExe], {
+        cwd: basaltRoot, windowsHide: true,
+        env: { ...context.env, PYTHONUTF8: '1' },
+        stdio: ['ignore', log, log],
+    });
+    const done = new Promise(resolve => {
+        child.once('error', e => resolve(e.message));
+        child.once('exit', (code, sig) => resolve('exit ' + (code ?? sig)));
+    });
+    const alive = () => !!child.pid && child.exitCode == null && child.signalCode == null;
+    function close() {
+        if (!alive()) return;
+        if (process.platform === 'win32') {
+            const r = spawnSync('taskkill.exe', ['/pid', String(child.pid), '/t', '/f'], { windowsHide: true });
+            if (r.status !== 0 && alive()) child.kill();
+        } else child.kill();
+    }
+    function interrupt() { stopping = true; close(); }
+    function cancel() { close(); }
+    let signal, owned = false, serverPid = 0;
+    process.on('SIGINT', interrupt);
+    process.on('SIGTERM', interrupt);
+    context.signal?.addEventListener('abort', cancel, { once: true });
+    try {
+        context.signal?.throwIfAborted();
+        if (!child.pid) throw Error(await done);
+        const props = await basaltReady(alias, alive);
+        if (!alive()) throw Error(await done);
+        serverPid = resolveListenerPid(child.pid);
+        owned = serverPid > 0;
+        if (!owned) throw Error('Cannot confirm the owner of the Basalt port.');
+        const freeAfterLoadMiB = device().gpu.initialFreeMiB;
+        await save(file + '.placement.json', { name, engine: 'basalt', props, budget, freeAfterLoadMiB });
+        context.onStage?.('warming', { name });
+        const warm = await api('/v1/chat/completions', {
+            model: alias,
+            messages: [{ role: 'user', content: 'Reply with ready.' }],
+            max_tokens: 16,
+            reasoning_effort: 'none',
+            temperature: 0,
+        }, 120000);
+        if (!warm?.choices?.length) throw Error('Basalt warmup returned no choices.');
+        if (!alive() || !ownsListener(serverPid)) throw Error('Basalt stopped during warmup.');
+        const key = basaltInstanceKey(await api('/health'), serverPid);
+        signal = await serviceSignal(work, { name, engine: 'basalt', alias, pid: serverPid, key, edition: 'uncensored' });
+        context.onStage?.('ready', { name, id: signal.id, edition: 'uncensored' });
+        console.log('Ready: ' + origin + '  |  ' + alias + '  |  uncensored (Unbound)  |  ' + p.context + '  |  Ctrl+C or node run.mjs stop');
+        await watchBasaltLoaded(alias, serverPid, key, () => alive() && !signal.requested(), available => {
+            console.log(available ? 'Basalt responded.' : 'Waiting for a response from Basalt.');
+            context.onStage?.(available ? 'ready' : 'unavailable', { name, id: signal.id, edition: 'uncensored' });
+        });
+        if (!alive() && current() && !context.signal?.aborted) throw Error('Server stopped: ' + await done);
+    } finally {
+        if (current() && !context.signal?.aborted && owned && alive() && ownsListener(serverPid)) {
+            await api('/pause', { unload: true }, 15000).catch(() => {});
+        }
+        close();
+        await done;
+        context.signal?.removeEventListener('abort', cancel);
+        await signal?.close();
+        await new Promise(resolve => log.end(resolve));
+        process.removeListener('SIGINT', interrupt);
+        process.removeListener('SIGTERM', interrupt);
+    }
+}
+
 export async function runServer(name, context, job) {
     context.signal?.throwIfAborted();
-    const { alias, draft, margin, ffn, prefetch, lazy, mapped, studio } = profile(name);
+    const { alias, context: expectedContext, draft, margin, ffn, prefetch, lazy, mapped, studio, hybrid } = profile(name);
     const binary = context.binary ?? defaultBinary;
     await checkPort();
     const file = join(context.folder, name + '-' + timestamp());
@@ -336,7 +608,14 @@ export async function runServer(name, context, job) {
             !Number.isFinite(budget.freeMiB) || warning)) throw Error(warning || 'Studio needs Windows memory counters.');
     if (warning) console.warn(warning);
     checkCommit(budget, name);
-    await writeFile(file + '.ini', preset(name, context.weights, budget?.additionalMiB));
+    let slotCache = null;
+    let weightsForPreset = context.weights;
+    if (!studio) {
+        slotCache = join(work, 'slot-cache');
+        await mkdir(slotCache, { recursive: true });
+        weightsForPreset = { slotCache, ...context.weights };
+    }
+    await writeFile(file + '.ini', preset(name, weightsForPreset, budget?.additionalMiB));
     const log = createWriteStream(file + '.log', { flags: 'wx' });
     await once(log, 'open');
     console.log('\n' + name + ' | ' + alias + ' | log ' + file + '.log');
@@ -373,14 +652,15 @@ export async function runServer(name, context, job) {
     try {
         context.signal?.throwIfAborted();
         if (!child.pid) throw Error(await done);
-        const props = await ready(alias, alive);
+        const props = await ready(alias, alive, api, wait, expectedContext);
         if (!alive()) throw Error(await done);
         owned = ownsListener(child.pid);
         if (!owned) throw Error('Cannot confirm the owner of the Glimmer port.');
         const memory = allocation(await readFile(file + '.log', 'utf8'));
         if (Boolean(draft) !== memory.dflash2) throw Error('Wrong speculative decoder. Inspect ' + file + '.log');
-        if (!/^(?:\(guessed\) )?NVFP4$/.test(props.model_ftype)) throw Error('Expected NVFP4 on ' + alias);
-        if (ffn && (!memory.ffn || memory.fitSkippedDraft || !memory.fitWithParent || memory.gpuLayers[0]?.used !== 53)) {
+        if (!isSupportedFtype(props.model_ftype)) throw Error('Expected NVFP4 or IQ3_XXS on ' + alias);
+        const fullGpu = Boolean(hybrid && !memory.ffn && !memory.modelBuffersMiB.CUDA_Host);
+        if (ffn && ((!memory.ffn && !fullGpu) || memory.fitSkippedDraft || !memory.fitWithParent || memory.gpuLayers[0]?.used !== 53)) {
             throw Error('FFN placement unavailable for ' + name + '. Check the build and VRAM. Try balanced or reserve.');
         }
         if (lazy && !memory.lazyEmbedding) throw Error('Lazy input embedding not enabled. Check ' + file + '.log');
@@ -396,22 +676,26 @@ export async function runServer(name, context, job) {
         memory.freeAfterLoadMiB = device().gpu.initialFreeMiB;
         await save(file + '.placement.json', { name, props, memory });
         console.log('Placement:', memory);
+        if (context.weights?.lora) await setLoadedEdition('standard', alias);
         context.onStage?.('warming', { name });
         // Прогрев загрузчика не охватывает DFlash-2 и очередь передачи весов.
         const result = job ? await job(alias, { file, memory, pid: child.pid })
-            : await benchmark({ model: alias, runs: 1 }, { warmupOnly: true });
+            : await benchmark({ model: alias, runs: 1 }, { warmupOnly: true, expectedContext });
         memory.prefetchActive = allocation(await readFile(file + '.log', 'utf8')).prefetchActive;
-        if (ffn && Boolean(prefetch) !== memory.prefetchActive) {
+        if (ffn && !hybrid && Boolean(prefetch) !== memory.prefetchActive) {
             throw Error('Unexpected weight prefetch mode for ' + name + '. Check ' + file + '.log');
         }
         await save(file + '.placement.json', { name, props, memory, ...(!job && { warmup: result }) });
         if (job) return { ...result, props, memory };
         console.log('Warmup:', result, '| NVFP4 prefetch:', memory.prefetchActive);
         if (!alive() || !ownsListener(child.pid)) throw Error('Glimmer stopped during warmup.');
+        const initialEdition = await readEdition(work).catch(() => 'standard');
+        if (initialEdition === 'uncensored') await setLoadedEdition('uncensored', alias);
+        if (slotCache) await restoreSlotCache(name, alias, slotCache, weightsForPreset).catch(e => console.warn('Slot restore skipped:', e.message));
         const key = instanceKey(await api('/models'), alias);
-        signal = await serviceSignal(work, { name, pid: child.pid, key });
-        context.onStage?.('ready', { name, id: signal.id });
-        console.log('Ready: ' + origin + '  |  ' + alias + '  |  32768  |  Ctrl+C or node run.mjs stop');
+        signal = await serviceSignal(work, { name, pid: child.pid, key, edition: initialEdition, cvec: Boolean(weightsForPreset.cvec) });
+        context.onStage?.('ready', { name, id: signal.id, edition: initialEdition });
+        console.log('Ready: ' + origin + '  |  ' + alias + '  |  ' + initialEdition + '  |  ' + expectedContext + (weightsForPreset.cvec ? '  |  Partner-CVec' : '') + '  |  Ctrl+C or node run.mjs stop');
         await watchLoaded(alias, key, () => alive() && !signal.requested(), available => {
             console.log(available ? 'Glimmer responded.' : 'Waiting for a response from the Glimmer router.');
             context.onStage?.(available ? 'ready' : 'unavailable', { name, id: signal.id });
@@ -419,6 +703,7 @@ export async function runServer(name, context, job) {
         if (!alive() && current() && !context.signal?.aborted) throw Error('Server stopped: ' + await done);
     } finally {
         if (current() && !context.signal?.aborted && owned && alive() && ownsListener(child.pid)) {
+            if (slotCache && !job) await saveSlotCache(name, alias, slotCache, weightsForPreset).catch(() => {});
             await api('/models/unload?wait=1', { model: alias }, 30000).catch(() => {});
         }
         close();
@@ -444,7 +729,7 @@ export async function tune(gpu, measure, checkpoint, select, active = current) {
         return trial;
     }
     await test('base', 1, 'baseline');
-    for (const name of ['balanced', 'greedy', 'short', 'split', 'cpu', 'attention', 'prefetch']) await test(name, 1, 'screen');
+    for (const name of ['gsq32', 'balanced', 'greedy', 'short', 'split', 'cpu', 'attention', 'prefetch']) await test(name, 1, 'screen');
     if (!ranking(log.trials).length) await test('reserve', 1, 'screen');
     const contenders = ranking(log.trials);
     const confirmed = [];
@@ -465,21 +750,125 @@ export async function tune(gpu, measure, checkpoint, select, active = current) {
     throw Error('No confirmed DFlash-2 + Pi profile. Previous selection kept. Inspect report.json and logs.');
 }
 
+export async function readCvecEnabled(dir = work) {
+    try {
+        const data = JSON.parse(await readFile(join(dir, 'cvec.json'), 'utf8'));
+        return typeof data?.enabled === 'boolean' ? data.enabled : true;
+    } catch (e) {
+        if (e.code === 'ENOENT') return true;
+        return true;
+    }
+}
+
+export async function saveCvecEnabled(enabled, dir = work) {
+    const value = Boolean(enabled);
+    await save(join(dir, 'cvec.json'), { enabled: value });
+    return value;
+}
+
+function slotMeta(name, weights) {
+    const p = profile(name);
+    return {
+        name,
+        context: p.context,
+        kv: p.kv,
+        model: (p.gsq && weights.gsq) || (p.lungo && weights.lungo) || (p.hybrid && weights.espresso) || weights.model || '',
+        cvec: weights.cvec || '',
+    };
+}
+
+export async function saveSlotCache(name, alias, slotCache, weights, get = api, post = postWorker) {
+    const filename = `slot-${name}.bin`;
+    const workerPort = childPort(await get('/models'), alias);
+    await post(workerPort, '/slots/0?action=save', { filename }, 8000);
+    await save(join(slotCache, `slot-${name}.meta.json`), slotMeta(name, weights));
+    return filename;
+}
+
+export async function restoreSlotCache(name, alias, slotCache, weights, get = api, post = postWorker) {
+    const filename = `slot-${name}.bin`;
+    const binPath = join(slotCache, filename);
+    const metaPath = join(slotCache, `slot-${name}.meta.json`);
+    if (!existsSync(binPath) || !existsSync(metaPath)) return false;
+    const saved = JSON.parse(await readFile(metaPath, 'utf8'));
+    if (!isDeepStrictEqual(saved, slotMeta(name, weights))) return false;
+    const workerPort = childPort(await get('/models'), alias);
+    await post(workerPort, '/slots/0?action=restore', { filename }, 8000);
+    console.log('Slot KV restored:', filename);
+    return true;
+}
+
+export async function triggerAnswerNow(targetId, root = process.env.LOCALAPPDATA, post = api) {
+    let body;
+    if (targetId) {
+        body = { request_id: targetId };
+    } else {
+        const sessionFile = root ? join(root, 'glimmer-5070ti', 'active-qwen4-session.txt') : '';
+        const sessionId = sessionFile && existsSync(sessionFile) ? (await readFile(sessionFile, 'utf8')).trim() : '';
+        if (!sessionId) throw Error('Нет активной сессии Qwen4. Укажите request_id явно: answer-now <id>.');
+        body = { session_id: sessionId };
+    }
+    return await post('/v1/answer_now', body, 5000);
+}
+
 export async function main([action, ...args], { signal, onStage } = {}) {
     if (!action || action === '--help') return console.log(usage);
     const { values, positionals: [arg, ...extra] } = parseArgs({
         args, allowPositionals: true, options: { server: { type: 'string' } },
     });
-    if (!['tune', 'serve', 'stop', 'verify'].includes(action) || extra.length || (action !== 'serve' && arg)) throw Error(usage);
+    if (!['tune', 'serve', 'stop', 'verify', 'edition', 'cvec', 'answer-now'].includes(action) || extra.length ||
+        (!['serve', 'edition', 'cvec', 'answer-now'].includes(action) && arg)) throw Error(usage);
     if (values.server !== undefined && (!values.server || action !== 'serve' || !arg)) throw Error(usage);
-    if (values.server && (profile(arg).mapped || profile(arg).studio)) throw Error('Use ' + arg + ' with the local build only.');
+    if (values.server && (isBasaltProfile(arg) || profile(arg).mapped || profile(arg).studio)) throw Error('Use ' + arg + ' with the local build only.');
+    if (action === 'cvec') {
+        if (!arg) {
+            const enabled = await readCvecEnabled(work);
+            console.log(JSON.stringify({ enabled }));
+            return;
+        }
+        const lower = arg.trim().toLowerCase();
+        if (!['on', 'off'].includes(lower)) throw Error('Используйте: cvec on | cvec off');
+        const enabled = await saveCvecEnabled(lower === 'on', work);
+        console.log('Partner-CVec ' + (enabled ? 'включён' : 'отключён') + ' (вступит в силу при следующем запуске Glimmer).');
+        return;
+    }
+    if (action === 'answer-now') {
+        const res = await triggerAnswerNow(arg);
+        console.log('answer_now:', JSON.stringify(res));
+        return;
+    }
+    if (action === 'edition') {
+        if (!arg) {
+            const saved = await readEdition(work).catch(() => 'standard');
+            const info = await serviceInfo(work).catch(() => null);
+            const live = info && ownsListener(info.pid)
+                ? (info.engine === 'basalt' ? 'uncensored' : (await getLoadedEdition(profile(info.name).alias).catch(() => null))?.edition)
+                : null;
+            console.log(JSON.stringify({ saved, active: live }));
+            return;
+        }
+        const edition = await saveEdition(arg, work);
+        const info = await serviceInfo(work).catch(() => null);
+        if (info && ownsListener(info.pid)) {
+            if (info.engine === 'basalt') {
+                if (edition !== 'uncensored') throw Error('Qwen4 Unbound v2.0 is built uncensored; switch to Glimmer Lungo for standard mode.');
+                console.log('Qwen4 Unbound is already uncensored.');
+                return;
+            }
+            await setLoadedEdition(edition, profile(info.name).alias);
+            console.log('Switched running Glimmer to ' + edition + '.');
+        } else {
+            console.log('Saved Glimmer edition: ' + edition + '.');
+        }
+        return;
+    }
     if (action === 'stop') {
         await stopService(work);
         console.log('Glimmer stopped.');
         return;
     }
     const binary = values.server ? resolve(values.server) : defaultBinary;
-    if (arg) profile(arg);
+    if (arg) anyProfile(arg);
     if (process.platform !== 'win32') throw Error('Use native Windows for the RTX 5070 Ti runner');
     const { uuid, gpu } = device();
     console.log(gpu);
@@ -487,9 +876,10 @@ export async function main([action, ...args], { signal, onStage } = {}) {
     await mkdir(folder, { recursive: true });
     if (action === 'verify') {
         const service = await activeProfile();
-        await ready('glimmer-df', () => true);
+        const expectedContext = profile(service.name).context;
+        await ready('glimmer-df', () => true, api, wait, expectedContext);
         const result = await benchmark({ model: 'glimmer-df', runs: 3 },
-            { checkWindow: true, requireMetrics: true,
+            { expectedContext, checkWindow: true, requireMetrics: true,
                 checkpoint: row => save(join(folder, 'verify-' + row.profile + '-' + row.seed + '.json'), row) });
         await activeProfile(service.id);
         const trial = { report: result, gpu, profile: service.name };
@@ -502,20 +892,32 @@ export async function main([action, ...args], { signal, onStage } = {}) {
         return;
     }
     await checkPort();
-    if (!existsSync(binary)) throw Error('Run tools\\glimmer-5070ti\\build.cmd first.');
     const env = serverEnv(uuid);
     await mkdir(env.LLAMA_CACHE, { recursive: true });
+    if (action === 'serve' && isBasaltProfile(arg)) {
+        checkCommit(windowsMemory(), arg);
+        signal?.throwIfAborted();
+        onStage?.('checking', { name: arg });
+        const weights = await ensureWeights(signal, 'qwen4');
+        return runBasaltServer(arg, { folder, env, weights, signal, onStage });
+    }
+    if (!existsSync(binary)) throw Error('Run tools\\glimmer-5070ti\\build.cmd first.');
     const devices = execFileSync(binary, ['--list-devices'], { cwd: dirname(binary), env, encoding: 'utf8', stdio: ['ignore','pipe','pipe'] });
     if (!/CUDA\d+.*5070 Ti/i.test(devices)) throw Error('RTX 5070 Ti not reported by the CUDA build: ' + devices);
     // Повторяем проверку перед каждым новым процессом, поскольку загрузка и подбор могут занять время.
     let name = arg;
     if (action === 'serve' && !name) {
-        name = existsSync(choice) ? savedProfile(JSON.parse(await readFile(choice, 'utf8'))) : 'prefetch';
+        name = existsSync(choice) ? savedProfile(JSON.parse(await readFile(choice, 'utf8'))) : 'gsq';
     }
-    checkCommit(windowsMemory(), action === 'tune' ? 'prefetch' : name);
+    checkCommit(windowsMemory(), action === 'tune' ? 'gsq32' : name);
     signal?.throwIfAborted();
     onStage?.('checking', { name });
-    const context = { folder, env, weights: await ensureWeights(signal), binary, devices, signal, onStage };
+    const weightMode = action === 'serve'
+        ? (profile(name).gsq ? 'gsq' : profile(name).lungo ? 'lungo' : profile(name).hybrid ? 'espresso' : 'full')
+        : 'all';
+    const loadedWeights = await ensureWeights(signal, weightMode);
+    if (!process.env.GLIMMER_CVEC && !(await readCvecEnabled(work))) delete loadedWeights.cvec;
+    const context = { folder, env, weights: loadedWeights, binary, devices, signal, onStage };
     if (action === 'serve') {
         return runServer(name, context);
     }

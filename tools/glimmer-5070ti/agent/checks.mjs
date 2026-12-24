@@ -1,0 +1,271 @@
+import { createHash } from 'node:crypto';
+import { lstatSync, readFileSync, realpathSync } from 'node:fs';
+import { isAbsolute, relative, resolve, sep } from 'node:path';
+
+// Команду исполняет штатный инструмент Pi. Здесь разбираем только свидетельство о проверке.
+// Нельзя засчитывать код последнего звена конвейера или вывод echo вместо результата тестов.
+const word = /^[\p{L}\p{N}_:./@=,+\\ -]+$/u;
+
+function purpose(values) {
+    if (!values.length) return;
+    const [executable, ...args] = values;
+    const tool = executable.split(/[\\/]/).at(-1).toLowerCase().replace(/\.(?:exe|cmd)$/, '');
+    if (tool === 'timeout' && args.length >= 2) {
+        let i = 0;
+        while (i < args.length && /^-/.test(args[i])) {
+            i += ['-k', '-s', '--kill-after', '--signal'].includes(args[i]) ? 2 : 1;
+        }
+        if (i + 1 < args.length && /^\d+(?:\.\d+)?[smhd]?$/i.test(args[i])) return purpose(args.slice(i + 1));
+        return;
+    }
+    let [action, sub, option] = args;
+    if (tool === 'npx') return purpose(args.slice(action === '--no-install' ? 1 : 0));
+    if (['npm', 'pnpm', 'yarn', 'bun'].includes(tool)) {
+        if (action === 'run') action = sub;
+        if (action === 'exec' || action === 'x') return purpose(args.slice(1));
+        if (/^test(?::[\w-]+)?$/.test(action)) return 'test';
+        if (/^build(?::[\w-]+)?$/.test(action)) return 'build';
+        if (/^(?:check|verify|validate|lint|typecheck)(?::[\w-]+)?$/.test(action)) return 'check';
+    }
+    if (tool === 'node' && action) {
+        if (action === '--test') return 'test';
+        if (action === '--check' && sub) return 'check';
+        const file = /^(?:(?:[\p{L}\p{N}_.:/\\-]+)[\\/])?(test|check|verify)(?:[-._][\w.-]+)*\.[cm]?[jt]s$/iu.exec(action);
+        if (file) return file[1].toLowerCase() === 'test' ? 'test' : 'check';
+    }
+    if (['py', 'python', 'python3'].includes(tool) && action) {
+        if (action === '-m') {
+            if (['pytest', 'unittest'].includes(sub)) return 'test';
+            if (['py_compile', 'compileall', 'json.tool'].includes(sub) && option) return 'check';
+        }
+        const file = /^(?:(?:[\p{L}\p{N}_.:/\\-]+)[\\/])?(test|check|verify)(?:[-._][\w.-]+)*\.py$/iu.exec(action);
+        if (file) return file[1].toLowerCase() === 'test' ? 'test' : 'check';
+    }
+    if (tool === 'cargo') {
+        if (action === 'test' || (action === 'nextest' && sub === 'run')) return 'test';
+        if (action === 'build') return 'build';
+        if (action === 'check' || action === 'clippy' || (action === 'fmt' && args.includes('--check'))) return 'check';
+    }
+    if (tool === 'cmake' && action === '--build' && sub) return 'build';
+    if (['dotnet', 'go'].includes(tool) && ['test', 'build'].includes(action)) return action;
+    if (['pytest', 'vitest', 'jest', 'ctest', 'invoke-pester'].includes(tool)) return 'test';
+    if (tool === 'playwright' && action === 'test') return 'test';
+    if (['tsc', 'eslint', 'svelte-check', 'oxlint'].includes(tool) ||
+        (tool === 'biome' && ['check', 'lint', 'ci'].includes(action)) ||
+        (tool === 'oxfmt' && args.includes('--check')) ||
+        (tool === 'ruff' && action === 'check')) return 'check';
+}
+
+export const script = name => name === 'bash' || name === 'powershell';
+export const editor = name => name === 'edit' || name === 'write';
+export const codeFile = path => !/(?:^|[\\/])(?:\.(?:gitignore|gitattributes|editorconfig|dockerignore|npmignore|prettierignore|eslintignore)|LICENSE(?:\.[\w-]+)?)$|\.(?:mdx?|rst|txt|adoc|log|svg|csv)$/i.test(path);
+
+export function commandInfo(raw) {
+    if (typeof raw !== 'string' || raw.length > 512 || /[\n\r\0]/.test(raw)) return;
+    let cmd = raw.trim();
+    let dir = '';
+    const cd = /^cd ([\p{L}\p{N}_.:/\\-]+) && (.*)$/u.exec(cmd);
+    if (cd) [, dir, cmd] = cd;
+    cmd = cmd.replace(/(?: +2>(?:&1|\/dev\/null|nul))+$/i, '');
+    // Пробелы внутри кавычек относятся к одному пути. Подстановки, операторы
+    // оболочки и незакрытые кавычки не принимаем за отдельные аргументы.
+    const args = cmd.match(/"[^"]*"|'[^']*'|\S+/g) ?? [];
+    if (!args.length || args.join(' ') !== cmd.replace(/[ \t]+/g, ' ')) return;
+    const values = args.map(x => /^["']/.test(x) ? x.slice(1, -1) : x);
+    if (args.some((x, i) => !word.test(values[i]) ||
+        (/^["']/.test(x) && (x.length < 3 || x.at(-1) !== x[0] || values[i].endsWith('\\'))) ||
+        (values[i].includes(' ') && !/[./\\]/.test(values[i])))) return;
+    cmd = values.map(x => x.includes(' ') ? '"' + x + '"' : x).join(' ');
+    if (/(?:^| )(?:-h|--help|--version|--list(?:Tests)?|--collect-only|--no-run|--dry-run|--if-present|--watch|--passWithNoTests)(?: |$|=)/i.test(cmd)) return;
+    const kind = purpose(values);
+    if (!kind) return;
+    // Только способ запуска и оформление. Фильтр набора или другой каталог
+    // делают проверку отдельной, даже если у команд совпало начало.
+    const suite = cmd.replace(/(?: (?:--runInBand|--no-color|--color=(?:never|always)|--quiet|--verbose))+$/g, '').replace(/ --$/, '');
+    return {
+        cmd, dir, suite, key: (dir ? dir + ' / ' : '') + suite, tests: kind === 'test', build: kind === 'build',
+    };
+}
+
+// При успешном && известно, что выполнены все шаги. Если шаги смешаны
+// с произвольными командами или нельзя отнести счётчики к одному набору,
+// не считаем всю строку доказательством отдельных проверок.
+export function commandList(raw) {
+    const single = commandInfo(raw);
+    if (single) return [single];
+    if (typeof raw !== 'string' || raw.length > 512 || /[\n\r\0]/.test(raw)) return [];
+    const parts = raw.trim().split(/\s*&&\s*/);
+    const prefix = /^cd [\p{L}\p{N}_.:/\\-]+$/u.test(parts[0]) ? parts.shift() + ' && ' : '';
+    if (parts.length < 2 || parts.length > 8) return [];
+    const commands = parts.map(part => commandInfo(prefix + part));
+    return commands.every(Boolean) && commands.filter(c => c.tests).length <= 1 ? commands : [];
+}
+
+export function requestedCommands(prompt) {
+    const explicit = [];
+    const prose = prompt.replace(/[`«]([^`»\r\n]+)[`»]/g, (match, raw) => {
+        const members = commandList(raw);
+        if (!members.length) return match;
+        explicit.push(...members.map(c => (c.dir ? 'cd ' + c.dir + ' && ' : '') + c.cmd));
+        return ' ';
+    });
+    const candidates = prose.match(/(?:\bnode (?:--check [\w./\\-]+\.[cm]?[jt]s|--test(?: (?:[\w./\\-]+\.[cm]?[tj]s|"[^"\r\n]+\.[cm]?[tj]s"|'[^'\r\n]+\.[cm]?[tj]s'))*|(?:[\w./\\-]+[\\/])?(?:test|verify|check)(?:[-.][\w.-]+)*\.[cm]?[jt]s)|\b(?:pnpm|npm|yarn|bun) (?:run )?(?:test|typecheck|lint|check|build|verify|validate)(?::[\w-]+)?|\bbiome (?:check|lint|ci)\b|\boxlint\b|\boxfmt --check\b|\bcargo (?:test|check|build|clippy)(?: (?:(?:-p|--package|--test|--bin|--features) [\w-]+|--(?:lib|workspace|all-features|release|tests)))*|\b(?:python3? -m )?pytest\b|\bgo test\b|\bdotnet test\b)/gi) ?? [];
+    return [...new Set([...explicit, ...candidates.filter(x => commandInfo(x))])].slice(0, 12);
+}
+
+// Счётчики Node в форматах TAP и spec. Если несколько пакетов напечатали
+// свои итоги или клиент обрезал вывод, не выдаём часть за общий результат.
+function summary(output, truncated) {
+    if (truncated) return {};
+    const rows = new Map();
+    for (const [, name, n] of output.matchAll(/(?:^|\n)\s*(?:ℹ |# )?(pass|tests|skipped|todo|cancelled) (\d+)\b/g)) {
+        if (rows.has(name)) return {};
+        rows.set(name, Number(n));
+    }
+    const count = rows.get('pass');
+    const total = rows.get('tests');
+    const omitted = (rows.get('skipped') ?? 0) + (rows.get('todo') ?? 0) + (rows.get('cancelled') ?? 0);
+    return { count, total, executed: total === undefined ? undefined : total - omitted };
+}
+
+export function checkResult(data, isError, tests = false) {
+    const exit = Number.isSafeInteger(data?.exit_code) ? data.exit_code : null;
+    const output = typeof data?.output === 'string' ? data.output : '';
+    const passed = /(?:^|\n)\s*(?:(?:ℹ |# )?pass [1-9]\d*\b)|\b[1-9]\d* passed\b/i.test(output);
+    const empty = !passed && ((tests && !output.trim()) ||
+        /(?:^|\n)\s*(?:ℹ |# )?(?:tests? 0\b|pass 0\b|no tests? (?:found|ran|collected)|1\.\.0\b)|\b0 passed\b/i.test(output));
+    const red = /(?:^|\n)\s*(?:not ok\b|(?:ℹ |# )?(?:fail|cancelled) [1-9]\d*\b)|\b[1-9]\d* (?:failed|failures)\b|\btest result: FAILED\b/i.test(output);
+    return {
+        exit, ...summary(output, data?.truncated),
+        ok: !isError && exit === 0 && !empty && !red,
+        reason: isError && !exit ? 'ошибка инструмента' : exit === null ? 'нет кода выхода' :
+            exit ? 'код выхода ' + exit : red ? 'есть сбои или отмена' : empty ? 'нет подтверждения пройденных тестов' : '',
+    };
+}
+
+function inside(root, path) {
+    const rel = relative(root, path);
+    return rel && !isAbsolute(rel) && !rel.startsWith('..' + sep) && rel !== '..';
+}
+
+export function isInside(root, name) {
+    if (typeof name !== 'string' || !name || name.length > 2048) return false;
+    try {
+        return inside(root, resolve(root, name));
+    } catch {
+        return false;
+    }
+}
+
+// Проверяем только обычные файлы, явно изменённые через Pi. Обход всего дерева
+// на каждой реплике и чтение внешних ссылок не нужны.
+export function fingerprint(cwd, name) {
+    if (typeof name !== 'string' || !name || name.length > 2048) return null;
+    try {
+        const path = resolve(cwd, name);
+        if (!inside(cwd, path) || !inside(realpathSync(cwd), realpathSync(path))) return null;
+        const stat = lstatSync(path);
+        if (!stat.isFile()) return null;
+        if (stat.size > 4 * 1024 * 1024) return [stat.size, stat.mtimeMs, stat.ctimeMs, stat.ino].join('/');
+        return createHash('sha256').update(readFileSync(path)).digest('hex');
+    } catch {
+        return null;
+    }
+}
+
+export function revision(cwd, files, originals) {
+    const hash = createHash('sha256');
+    for (const [index, name] of files.entries()) {
+        const value = originals ? originals[index] : fingerprint(cwd, name);
+        if (value == null) return null;
+        hash.update(JSON.stringify([name, value]));
+    }
+    return hash.digest('hex');
+}
+
+// Наблюдаем только чтение. Сохранение в файл и внешние обработчики
+// способны изменить результат уже после последнего теста.
+function reads(raw) {
+    if (typeof raw !== 'string' || raw.length > 2048 || /--(?:output|ext-diff|exec)(?:[ =]|$)/i.test(raw)) return;
+    const commands = raw.trim().split(/\s*(?:;|&&|\r?\n)\s*/);
+    if (commands.length > 1 && /^cd [\p{L}\p{N}_.:/\\-]+$/u.test(commands[0]) &&
+        /^cd [\p{L}\p{N}_.:/\\-]+ && /u.test(raw.trim())) commands.shift();
+    if (commands.every(cmd => /^(?:git (?:diff|status|log|show|ls-files)|ls|pwd|dir|cat|rg|findstr|Get-Content|Get-ChildItem)(?: [\p{L}\p{N}_ .:@*\\/-]+)?$/iu.test(cmd))) return commands;
+}
+
+export function diff(raw) {
+    const last = reads(raw)?.at(-1);
+    return !!last && /^git diff(?: (?:--(?:no-color|cached|staged|no-ext-diff|no-textconv)?|[\p{L}\p{N}_.][\p{L}\p{N}_.\/\\-]*))*$/u.test(last);
+}
+
+export function inspection(raw) {
+    return !!reads(raw);
+}
+
+// Разбиваем команду по верхнеуровневым разделителям (вне кавычек), чтобы безопасно
+// отличать чтение, коммиты и вызовы Orca от скриптов, меняющих файлы проекта.
+function splitTopLevel(raw) {
+    const parts = [];
+    let cur = '';
+    let quote = '';
+    for (let i = 0; i < raw.length; i++) {
+        const ch = raw[i];
+        if (quote) {
+            cur += ch;
+            if (ch === '\\' && quote === '"' && i + 1 < raw.length) { cur += raw[++i]; continue; }
+            if (ch === quote) quote = '';
+            continue;
+        }
+        if (ch === '\'' || ch === '"') { quote = ch; cur += ch; continue; }
+        if (ch === '&' && raw[i + 1] === '&') { parts.push(cur.trim()); cur = ''; i++; continue; }
+        if (ch === ';' || ch === '\n' || ch === '\r') { parts.push(cur.trim()); cur = ''; continue; }
+        cur += ch;
+    }
+    if (quote) return null;
+    if (cur.trim()) parts.push(cur.trim());
+    return parts.filter(Boolean);
+}
+
+function unquoted(segment) {
+    return segment.replace(/'[^']*'|"(?:\\.|[^"\\])*"/g, '""');
+}
+
+function harmlessPipePart(part) {
+    const plain = unquoted(part);
+    // Запрещаем перенаправление stdout в файл (кроме stderr 2>&1 / 2>/dev/null / 2>NUL) и флаги записи.
+    if (/(?:^|[^2])>|>>|--(?:output|ext-diff|exec)(?:[ =]|$)/i.test(plain)) return false;
+    if (/^(?:git(?: -C (?:""|[\p{L}\p{N}_.:/\\-]+))? (?:diff|status|log|show|ls-files|add|commit|rev-parse|remote|tag|worktree list|branch(?: (?:--show-current|--list|-l|-a|-v))?|config(?: (?:--get|--list|user\.[a-z]+))?)|orca (?:orchestration|bot|repo|worktree|status)|cd|ls|pwd|dir|cat|rg|grep|egrep|fgrep|head|tail|wc|echo|sleep|true|findstr|Get-Content|Get-ChildItem)(?: |$)/iu.test(plain.trim())) {
+        return true;
+    }
+    return false;
+}
+
+// Команды, которые не меняют исходники в рабочем дереве (чтение, коммит, отчёт в Orca).
+// Любая реальная правка файлов дополнительно отслеживается по SHA-256 через revision().
+export function harmless(raw) {
+    if (reads(raw)) return true;
+    if (typeof raw !== 'string' || !raw.trim() || raw.length > 16384) return false;
+    const segments = splitTopLevel(raw);
+    if (!segments || !segments.length) return false;
+    for (const seg of segments) {
+        const plain = unquoted(seg);
+        if (/\|\|/.test(plain)) return false;
+        const pipes = [];
+        let cur = '', quote = '';
+        for (let i = 0; i < seg.length; i++) {
+            const ch = seg[i];
+            if (quote) {
+                cur += ch;
+                if (ch === '\\' && quote === '"' && i + 1 < seg.length) { cur += seg[++i]; continue; }
+                if (ch === quote) quote = '';
+                continue;
+            }
+            if (ch === '\'' || ch === '"') { quote = ch; cur += ch; continue; }
+            if (ch === '|') { pipes.push(cur.trim()); cur = ''; continue; }
+            cur += ch;
+        }
+        if (cur.trim()) pipes.push(cur.trim());
+        if (!pipes.length || !pipes.every(harmlessPipePart)) return false;
+    }
+    return true;
+}

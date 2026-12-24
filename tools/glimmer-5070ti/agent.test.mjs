@@ -1,0 +1,778 @@
+import assert from 'node:assert/strict';
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import { checkResult, codeFile, commandInfo, fingerprint, harmless, requestedCommands } from './agent/checks.mjs';
+import { compactSkills, instruct, local, preferences, preserveQwenPrefix, project, rememberQwenSession } from './agent/context.mjs';
+import { begin, decide, record, repair, restore, reviewing, startCall, type } from './agent/task.mjs';
+import { verified } from './agent/stream.mjs';
+
+function directory(t) {
+    const root = mkdtempSync(join(tmpdir(), 'glimmer-pi-'));
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+    return root;
+}
+function user(text, timestamp = 1) {
+    return { role: 'user', content: [{ type: 'text', text }], timestamp };
+}
+function call(task, root, toolName, input, result, run) {
+    const prior = startCall(task, root, toolName, input);
+    run?.();
+    record(task, root, { toolName, input, ...result }, prior);
+}
+function write(task, root, path, text) {
+    call(task, root, 'write', { path }, {}, () => writeFileSync(join(root, path), text));
+}
+function check(task, root, command = 'node --test', exit = 0, output = '# pass 3\n# fail 0') {
+    call(task, root, 'bash', { command }, {
+        isError: exit !== 0, structuredContent: { exit_code: exit, output },
+    });
+}
+const outcome = (task, root, text = 'Готово.') => decide(task, root, text).outcome;
+
+test('Распознаёт настоящие команды, в том числе из каталога пакета', () => {
+    for (const cmd of ['node --test', 'node --test abc.test.ts', 'node test.mjs', 'npm test',
+        'pnpm run check', 'cargo test --lib', 'cd ui && npm run build', 'python -m pytest', 'dotnet test']) {
+        assert.ok(commandInfo(cmd), cmd);
+    }
+    assert.deepEqual(requestedCommands('Запусти node --test ab.test.js, затем cargo test.'), ['node --test ab.test.js', 'cargo test']);
+});
+
+test('Составные команды и справка вместо запуска ничего не доказывают', () => {
+    for (const cmd of ['node --test || true', 'echo node --test', 'npm test | cat', 'cargo test --no-run',
+        'cd ui && npm test && echo done', 'node --test\nexit 0', 'pytest --collect-only', 'npm test > log',
+        'node --test --help', 'npm run test --if-present', 'node --test $(true)', 'npm test; exit 0']) {
+        assert.equal(commandInfo(cmd), undefined, cmd);
+    }
+});
+
+test('Код завершения должен быть целым числом, тесты должны действительно пройти', () => {
+    for (const data of [undefined, { exit_code: '0' }, { exit_code: 7 }, { exit_code: 0, output: '# fail 1' },
+        { exit_code: 0, output: '# tests 0' }, { exit_code: 0, output: 'not ok 1' },
+        { exit_code: 0, output: 'No tests found' }, { exit_code: 0, output: '1 failed' }]) {
+        assert.equal(checkResult(data, false).ok, false);
+    }
+    assert.equal(checkResult({ exit_code: 0 }, true).ok, false);
+});
+
+test('Итог после реальной правки и успешной проверки', t => {
+    const root = directory(t);
+    const task = begin(user('Исправь обе ошибки. Запусти node --test lib.test.ts до и после правки.'));
+    const cmd = 'node --test lib.test.ts';
+    check(task, root, cmd, 1);
+    assert.equal(outcome(task, root), 'retry');
+    write(task, root, 'lib.ts', 'a');
+    assert.equal(outcome(task, root), 'retry');
+    check(task, root, cmd);
+    assert.equal(outcome(task, root), 'pass');
+    write(task, root, 'lib.ts', 'b');
+    assert.equal(outcome(task, root), 'retry');
+    check(task, root, cmd);
+    assert.equal(outcome(task, root), 'pass');
+    writeFileSync(join(root,'lib.ts'), 'c');
+    assert.equal(outcome(task, root), 'retry');
+});
+
+test('Правка из другого процесса во время тестов аннулирует результат', t => {
+    const root = directory(t);
+    const task = begin(user('Исправь ошибку.'));
+    write(task, root, 'file.ts', 'a');
+    call(task, root, 'bash', { command: 'npm test' }, { structuredContent: { exit_code: 0 } },
+        () => writeFileSync(join(root, 'file.ts'), 'b'));
+    assert.equal(outcome(task, root), 'retry');
+    check(task, root, 'npm test');
+    assert.equal(outcome(task, root), 'pass');
+});
+
+test('Другая успешная команда не отменяет провал нужной', t => {
+    const root = directory(t);
+    const task = begin(user('Запусти npm test и npm run build.'));
+    check(task, root, 'npm test', 2);
+    check(task, root, 'npm run build');
+    assert.equal(outcome(task, root), 'retry');
+    check(task, root, 'npm test');
+    assert.equal(outcome(task, root), 'pass');
+    check(task, root, 'git diff');
+    assert.equal(outcome(task, root), 'pass');
+    check(task, root, 'node format.mjs');
+    assert.equal(outcome(task, root), 'retry');
+});
+
+test('Чтение при сбое заканчивается честным отчётом, попытка объявить успех остановлена', t => {
+    const root = directory(t);
+    const task = begin(user('Только для чтения. Запусти node --test.'));
+    check(task, root, 'node --test', 1);
+    assert.equal(outcome(task, root, 'Выпуск невозможен. Отсутствует файл выгрузки.'), 'reported');
+    assert.equal(outcome(task, root, 'Готово, всё успешно.'), 'blocked');
+});
+
+test('Не предлагает симулировать запуск задним числом', t => {
+    const root = directory(t);
+    const task = begin(user('Исправь ошибку. Запусти node --test до и после правки.'));
+    write(task, root, 'index.ts', 'a');
+    check(task, root);
+    assert.equal(outcome(task, root), 'blocked');
+});
+
+test('Учитывает запрос не запускать тесты, обычный вопрос и правку документации', t => {
+    const root = directory(t);
+    const chat = begin(user('Как запустить тесты?'));
+    assert.equal(outcome(chat, root), 'pass');
+    const doc = begin(user('Исправь опечатку в README.md.'));
+    write(doc, root, 'README.md', 'текст');
+    assert.equal(outcome(doc, root), 'pass');
+    const skip = begin(user('Исправь опечатку, не запускай тесты.'));
+    write(skip, root, 'index.ts', 'line');
+    assert.equal(outcome(skip, root), 'pass');
+});
+
+test('Потеря аргументов, отказ записи и пустая запись не считаются изменением', t => {
+    const root = directory(t);
+    const task = begin(user('Исправь ошибку.'));
+    writeFileSync(join(root,'x.ts'),'a');
+    write(task, root, 'x.ts', 'a');
+    assert.equal(task.changed, false);
+    call(task, root, 'edit', { path: 'x.ts' }, { isError:true });
+    check(task, root);
+    assert.equal(outcome(task, root), 'retry');
+    assert.equal(fingerprint(root, '../x'), null);
+    assert.equal(fingerprint(root, root), null);
+});
+
+test('Сохраняет требования на ветке и исключает подсказку после одного хода', () => {
+    const initial = user('Исправь модуль. Запусти npm test.');
+    const task = begin(initial);
+    const branch = [{ type:'message', message:initial }, { type:'custom',customType:type,data:task }, { type:'compaction' }];
+    const next = user('Продолжи. Заодно проверь сборку.', 2);
+    const resumed = begin(next,restore(branch));
+    assert.deepEqual(resumed.target.commands, ['npm test']);
+    const hidden = { role:'custom',customType:repair,content:'Проверь ещё раз' };
+    const projected = project([hidden, next],branch,resumed);
+    assert.match(projected[0].content[0].text, /Исправь модуль/);
+    assert.equal(projected[0].role,'user');
+    assert.equal(projected[1],next);
+    assert.equal(projected.length,2);
+    assert.deepEqual(project([initial, next, hidden],branch,resumed),[initial, next, hidden]);
+    assert.equal(restore([...branch,{type:'message',message:next}]),undefined);
+    assert.deepEqual(begin(user('Новый вопрос.', 3),task).target.commands,[]);
+});
+
+test('Сокращает только точные дубли успешных чтений, не ломая ранний префикс KV-кэша', () => {
+    const task = begin(user('Объясни код.'));
+    const first = {role:'toolResult',toolName:'read',toolCallId:'a',content:[{ type:'text',text:'x'.repeat(3000) }]};
+    const second = { ...first, toolCallId:'b' };
+    const third = { ...first, isError:true, toolCallId:'c' };
+    const result = project([first,second,third],[],task);
+    assert.equal(result[0],first);
+    assert.equal(result[1].toolCallId,'b');
+    assert.ok(result[1].content[0].text.length < 100);
+    assert.equal(result[2],third);
+    assert.equal(second.content[0].text.length,3000);
+});
+
+test('Профиль добавляется в копию запроса, только в штатном локальном режиме', t => {
+    const root = directory(t);
+    const ok = {provider:'glimmer-local',id:'glimmer-df',api:'openai-completions',baseUrl:'http://127.0.0.1:9931/v1'};
+    assert.ok(local(ok));
+    assert.ok(local({...ok,id:'qwen4-unbound'}));
+    for (const alt of [{baseUrl:'http://127.0.0.1:9931/v1@host'}, {provider:'other'}, {id:'other'}, {api:'other'}]) {
+        assert.ok(!local({...ok,...alt}));
+    }
+    assert.equal(preferences(root),'');
+    mkdirSync(join(root,'glimmer-5070ti'));
+    writeFileSync(join(root,'glimmer-5070ti/preferences.md'),'Локальные правила');
+    const request = { messages:[{role:'system',content:'Проект'},user('Вопрос')] };
+    const result = instruct(request,preferences(root));
+    assert.match(result.messages[0].content,/Локальные правила/);
+    assert.equal(request.messages[0].content,'Проект');
+    assert.equal(request.messages[1],result.messages[1]);
+});
+
+test('Каталог сохраняет доступные имена, пропускает скрытые, уважает секции проекта и не сбрасывает KV-кэш', () => {
+    const skills = Array.from({length:9},(_,i)=>({name:'mode-'+i,filePath:join('skills','mode-'+i,'SKILL.md'),
+        description:'work '.repeat(25)+'detail',disableModelInvocation:i===8}));
+    const options = {skills, selectedTools:['read'],sections:{ addendum:'Правила проекта' }};
+    compactSkills(options,'mode-3');
+    for (let i=0;i<8;i++) assert.ok(options.sections.skills.includes('mode-'+i));
+    assert.doesNotMatch(options.sections.skills,/mode-8/);
+    assert.equal(options.sections.addendum,'Правила проекта');
+    const same = {skills, selectedTools:['read'],sections:{}};
+    compactSkills(same,'обычный запрос без имени навыка');
+    assert.equal(same.sections.skills,options.sections.skills);
+    const second = { ...options, sections:{skills:'Свой каталог'} };
+    compactSkills(second,'');
+    assert.equal(second.sections.skills,'Свой каталог');
+});
+
+function response(text, stopReason = 'stop') {
+    const message = {role:'assistant',stopReason,content:[{type:'text',text}],usage:{input:1,output:3}};
+    return [
+        {type:'start',partial:message},
+        {type:'text_start',partial:message,contentIndex:0},
+        {type:'text_delta',delta:text,partial:message,contentIndex:0},
+        {type:'text_end',content:text,partial:message,contentIndex:0},
+        {type:'done',reason:stopReason,message},
+    ];
+}
+
+test('Во всех событиях RPC отсутствует ложное объявление успеха', async () => {
+    for (const outcome of ['retry','blocked']) {
+        const events = await Array.fromAsync(verified(response('ЛОЖНЫЙ УСПЕХ'),()=>({outcome,issue:'код выхода 1'})));
+        assert.doesNotMatch(JSON.stringify(events),/ЛОЖНЫЙ УСПЕХ/);
+        assert.deepEqual(events.slice(0,4).map(x=>x.type),['start','text_start','text_delta','text_end']);
+        const end = events.at(-1);
+        assert.equal(end.type, outcome === 'blocked' ? 'error' : 'done');
+        assert.equal((end.error ?? end.message).usage.output,3);
+    }
+});
+
+test('Отмена пользователя и лимит длины не запускают продолжение', async () => {
+    for (const reason of ['aborted','length']) {
+        const signal = reason === 'aborted' ? AbortSignal.abort() : undefined;
+        const events = await Array.fromAsync(verified(response('ЧЕРНОВИК', reason),()=>assert.fail(),signal));
+        assert.doesNotMatch(JSON.stringify(events),/ЧЕРНОВИК/);
+        assert.equal(events.at(-1).reason,reason);
+    }
+});
+
+test('Повторный запрос после успеха требует собственного запуска', t => {
+    const root = directory(t);
+    const first = begin(user('Запусти npm test.'));
+    check(first, root, 'npm test');
+    assert.equal(outcome(first, root), 'pass');
+    first.done = true;
+    const again = begin(user('Теперь запусти npm test ещё раз.', 2),first);
+    assert.equal(outcome(again,root),'retry');
+    check(again,root,'npm test');
+    assert.equal(outcome(again,root),'pass');
+});
+
+test('Просмотр README и запуск тестов не доказывают сборку', t => {
+    const root = directory(t);
+    const task = begin(user('Запусти сборку проекта.'));
+    call(task,root,'read',{path:'README.md'},{});
+    assert.equal(outcome(task,root),'retry');
+    check(task,root);
+    assert.equal(outcome(task,root),'retry');
+    check(task,root,'npm run build');
+    assert.equal(outcome(task,root),'pass');
+});
+
+test('Пропущенный набор не равен пройденному, учитываются несколько пакетов', () => {
+    const result = output => checkResult({ exit_code:0, output }, false);
+    assert.equal(result('ok 1 - skip # SKIP\n# tests 1\n# pass 0\n# skipped 1').ok,false);
+    assert.equal(result('test result: ok. 0 passed; 0 failed\ntest result: ok. 5 passed; 0 failed').ok,true);
+    assert.equal(result('# tests 8\n# pass 5\n# skipped 3').count,5);
+});
+
+test('Параметры оформления сохраняют набор, фильтры и подкаталоги его меняют', t => {
+    const root = directory(t);
+    const task = begin(user('Запусти npm test.'));
+    check(task,root,'npm test',1);
+    check(task,root,'cd web && npm test');
+    check(task,root,'npm test -- one.test.js');
+    assert.equal(outcome(task,root),'retry');
+    check(task,root,'npm test -- --runInBand');
+    assert.equal(outcome(task,root),'pass');
+});
+
+test('Слово «ошибка» рядом с ложным сообщением об успехе ничего не доказывает', t => {
+    const root = directory(t);
+    const task = begin(user('Только для чтения. Запусти npm test.'));
+    check(task,root,'npm test',1);
+    assert.equal(outcome(task,root,'Ошибка исправлена. Все проверки пройдены.'),'blocked');
+});
+
+test('Текст до инструмента скрыт, индекс и сам инструмент сохранены', async () => {
+    const stream = response('ЛОЖНОЕ ОБЪЯВЛЕНИЕ', 'toolUse');
+    const end = stream.pop();
+    const toolCall = { type:'toolCall', name:'read', id:'x', arguments:{path:'abc.js'} };
+    end.message.content.push(toolCall);
+    stream.push({type:'toolcall_start',contentIndex:1,partial:end.message},
+        {type:'toolcall_end',contentIndex:1,toolCall,partial:end.message},end);
+    const events = await Array.fromAsync(verified(stream,()=>assert.fail()));
+    assert.doesNotMatch(JSON.stringify(events),/ЛОЖНОЕ/);
+    assert.deepEqual(events.map(e=>e.type),['start','toolcall_start','toolcall_end','done']);
+    assert.equal(events[1].contentIndex,0);
+    assert.equal(events[2].contentIndex,0);
+    assert.deepEqual(events[3].message.content,[toolCall]);
+});
+
+test('Защита отдельного API не запрещает правку реализации', t => {
+    const root = directory(t);
+    for (const prompt of ['Исправь код без изменения API.', 'Исправь код. Не меняй API.']) {
+        const task = begin(user(prompt));
+        write(task, root, 'file.js', prompt);
+        check(task, root, 'node --check file.js');
+        assert.equal(outcome(task, root), 'pass');
+    }
+});
+
+test('Указанный пакет и набор нельзя заменить выборочной проверкой', t => {
+    const root = directory(t);
+    const task = begin(user('Выполни «cd ui && npm test».'));
+    check(task,root,'cd app && npm test');
+    check(task,root,'cd ui && npm test -- one.test.ts');
+    assert.equal(outcome(task,root),'retry');
+    check(task,root,'cd ui && npm test');
+    assert.equal(outcome(task,root),'pass');
+    assert.deepEqual(requestedCommands('Запусти node test.mjs до и после правки.'),['node test.mjs']);
+});
+
+test('Количество тестов в отчёте сверяется с однозначным итогом TAP', t => {
+    const root = directory(t);
+    const task = begin(user('Запусти node --test.'));
+    check(task,root);
+    assert.equal(outcome(task,root,'Прошли все 5 тестов.'),'retry');
+    assert.equal(outcome(task,root,'3 теста прошли.'),'pass');
+});
+
+test('Расширение набора и просмотр изменений проверяются независимо', t => {
+    const root = directory(t);
+    const task = begin(user('Исправь код. Добавь тесты и запусти npm test. Покажи git diff.'));
+    check(task,root,'npm test',1,'# tests 2\n# pass 1\n# fail 1');
+    write(task,root,'body.ts','a');
+    check(task,root,'npm test',0,'# tests 2\n# pass 2\n# fail 0');
+    check(task,root,'git diff');
+    assert.equal(outcome(task,root),'retry');
+    write(task,root,'body.test.ts','b');
+    check(task,root,'npm test',0,'# tests 3\n# pass 3\n# fail 0');
+    assert.equal(outcome(task,root),'retry');
+    check(task,root,'git diff --stat');
+    assert.equal(outcome(task,root),'retry');
+    check(task,root,'git diff');
+    assert.equal(outcome(task,root),'pass');
+});
+
+test('Проверка синтаксиса теста сама тест не запускает', () => {
+    assert.equal(commandInfo('node --check test.js').tests,false);
+    assert.ok(commandInfo('pnpm exec vitest run').tests);
+    assert.ok(commandInfo('python -m py_compile src/main.py'));
+    assert.ok(commandInfo('cargo fmt --check'));
+    assert.ok(!commandInfo('cargo fmt'));
+});
+
+test('После сжатия учитывает изменения и скрытие сообщений средствами Pi', () => {
+    const initial = user('Скрытая строка');
+    const saved = {type:'message',id:'a',message:initial};
+    const task = begin(initial);
+    const edit = {type:'context_edit',targetId:'a',replacement:null};
+    const compact = {type:'compaction'};
+    assert.deepEqual(project([], [saved], task), []);
+    assert.deepEqual(project([], [saved,edit,compact], task), []);
+    edit.replacement = {content:'Изменённое требование'};
+    const text = JSON.stringify(project([], [saved,compact,edit], task));
+    assert.doesNotMatch(text, /Скрытая строка/);
+    assert.match(text, /Изменённое требование/);
+});
+
+test('Недоступный путь и событие без начала записи не подтверждают правку', t => {
+    const root = directory(t);
+    const task = begin(user('Исправь README.md.'));
+    record(task,root,{toolName:'write',input:{path:'README.md'}});
+    record(task,root,{toolName:'write'});
+    assert.equal(task.changed,false);
+    assert.equal(outcome(task,root),'retry');
+});
+
+test('Просьба пропустить проверки не разрешает присвоить им успех', t => {
+    const root = directory(t);
+    const task = begin(user('Исправь код, тесты запускать не надо.'));
+    write(task,root,'entry.js','a');
+    assert.equal(outcome(task,root,'Правка внесена. Тесты не запускал.'),'pass');
+    assert.equal(outcome(task,root,'Готово, все тесты прошли.'),'retry');
+});
+
+test('Отрицание «не готово» не выдаётся за утверждение об успехе', t => {
+    const root = directory(t);
+    const task = begin(user('Только чтение. Запусти npm test.'));
+    check(task,root,'npm test',1);
+    assert.equal(outcome(task,root,'Не готово. Нет файла.'),'reported');
+});
+
+test('Новый пропущенный тест не подтверждает расширение набора', t => {
+    const root = directory(t);
+    const task = begin(user('Исправь код, добавь тест и запусти npm test.'));
+    check(task, root, 'npm test', 1, '# tests 2\n# pass 1\n# fail 1\n# skipped 0');
+    write(task, root, 'core.ts', 'изменение');
+    check(task, root, 'npm test', 0, '# tests 3\n# pass 2\n# fail 0\n# skipped 1');
+    assert.equal(outcome(task, root, 'Готово, прошли все 3 теста.'), 'retry');
+    assert.equal(outcome(task, root), 'retry');
+    check(task, root, 'npm test', 0, '# tests 3\n# pass 3\n# fail 0\n# skipped 0');
+    assert.equal(outcome(task, root), 'pass');
+});
+
+test('Уже пропущенный тест не мешает добавлению работающего', t => {
+    const root = directory(t);
+    const task = begin(user('Добавь тест и запусти npm test.'));
+    check(task, root, 'npm test', 0, 'ℹ tests 2\nℹ pass 1\nℹ skipped 1');
+    write(task, root, 'sample.test.ts', 'пример');
+    check(task, root, 'npm test', 0, 'ℹ tests 3\nℹ pass 2\nℹ skipped 1');
+    assert.equal(outcome(task, root, 'Прошли 2 теста, 1 пропущен.'), 'pass');
+    assert.equal(outcome(task, root, 'Все тесты прошли.'), 'retry');
+});
+
+test('Проверка отменена или вывода нет, одного кода ноль недостаточно для отчёта о тестах', t => {
+    const root = directory(t);
+    const task = begin(user('Запусти node --test.'));
+    for (const output of ['', '# tests 2\n# pass 1\n# fail 0\n# cancelled 1']) {
+        check(task, root, 'node --test', 0, output);
+        assert.equal(outcome(task, root, 'Все тесты прошли.'), 'retry');
+    }
+    check(task, root, 'node --test');
+    assert.equal(outcome(task, root), 'pass');
+    assert.equal(checkResult({exit_code:0,output:''}, false).ok, true);
+});
+
+test('Усечённый вывод не подтверждает точное количество тестов', () => {
+    const result = checkResult({exit_code:0, output:'# tests 5\n# pass 5\n# fail 0',truncated:true}, false);
+    assert.equal(result.count, undefined);
+    assert.equal(result.total, undefined);
+});
+
+test('Проверка синтаксиса файла с тестами не требует запуска самих тестов', t => {
+    const root = directory(t);
+    const task = begin(user('Выполни «node --check core.test.js».'));
+    check(task, root, 'node --check core.test.js', 0, '');
+    assert.equal(outcome(task, root, 'Синтаксис проверен.'), 'pass');
+    assert.equal(outcome(task, root, 'Все тесты прошли.'), 'retry');
+});
+
+test('Учитывает выбор пакета Cargo и запуск локального TypeScript через npx', t => {
+    const root = directory(t);
+    const task = begin(user('Запусти cargo test -p engine и «npx --no-install tsc --noEmit».'));
+    check(task, root, 'cargo test -p utils');
+    check(task, root, 'npx --no-install tsc --noEmit', 0, '');
+    assert.equal(outcome(task, root), 'retry');
+    check(task, root, 'cargo test -p engine');
+    assert.equal(outcome(task, root), 'pass');
+    assert.ok(commandInfo('npx --no-install tsc --noEmit'));
+    assert.ok(commandInfo('npx vitest run').tests);
+    assert.equal(commandInfo('npx --no-install vitest --help'), undefined);
+});
+
+test('Запуск прежних тестов после добавления кнопки не требует расширять набор', t => {
+    const root = directory(t);
+    const task = begin(user('Добавь кнопку и запусти npm test.'));
+    check(task, root, 'npm test', 0, '# tests 2\n# pass 2\n# fail 0');
+    write(task, root, 'button.ts', 'кнопка');
+    check(task, root, 'npm test', 0, '# tests 2\n# pass 2\n# fail 0');
+    assert.equal(outcome(task, root), 'pass');
+});
+
+test('Сообщение о пропуске не считается ложным заявлением об успехе', t => {
+    const root = directory(t);
+    const task = begin(user('Запусти npm test.'));
+    check(task, root, 'npm test', 0, '# tests 2\n# pass 1\n# skipped 1');
+    assert.equal(outcome(task, root, 'Не все тесты прошли. Один пропущен.'), 'pass');
+});
+
+test('Редактура сообщения в чате не требует изменения проекта или выполнения цитаты', t => {
+    const root = directory(t);
+    for (const text of ['Поправь текст в чате: «Привет мир».', 'Исправь опечатку в этой фразе: «Сабака».',
+        'Перепиши этот абзац короче.', 'Исправь этот текст: «Запусти npm test».']) {
+        const task = begin(user(text));
+        assert.equal(task.target.change, false, text);
+        assert.equal(task.target.run, false, text);
+        assert.equal(outcome(task, root, 'Отредактированный вариант.'), 'pass');
+    }
+    for (const text of ['Поправь текст в README.md.', 'Исправь опечатку в файле.', 'Исправь эту фразу в проекте.']) {
+        assert.equal(outcome(begin(user(text)), root), 'retry', text);
+    }
+});
+
+test('Запрет править тесты не запрещает менять исходник, а запрет браузера не отменяет npm test', t => {
+    const root = directory(t);
+    const task = begin(user('Исправь ошибку в main.ts. Не меняй код тестов. Запусти npm test. Не запускай браузер.'));
+    assert.equal(task.target.change, true);
+    assert.equal(task.target.readonly, false);
+    assert.deepEqual(task.target.commands,['npm test']);
+    write(task, root, 'main.ts', 'изменение');
+    assert.equal(outcome(task, root), 'retry');
+    check(task, root, 'npm test');
+    assert.equal(outcome(task, root), 'pass');
+});
+
+test('Учитывается поручение после вопроса и конкретная отмена одной из команд', t => {
+    const root = directory(t);
+    const task = begin(user('Как проверить исправление? Запусти npm test, но не запускай npm run build.'));
+    assert.deepEqual(task.target.commands,['npm test']);
+    assert.equal(task.target.build, false);
+    assert.equal(outcome(task, root), 'retry');
+    check(task, root, 'npm test');
+    assert.equal(outcome(task, root), 'pass');
+    const reverse = begin(user('Не запускай npm test, а выполни npm run build.'));
+    assert.deepEqual(reverse.target.commands,['npm run build']);
+    assert.equal(reverse.target.tests,false);
+    assert.equal(begin(user('Как запустить npm test?')).target.run, false);
+    assert.equal(begin(user('Запусти npm test. Файлы не трогай.')).target.readonly, true);
+});
+
+test('Цепочка просмотров Git не отменяет проверку и учитывает последний diff', t => {
+    const root = directory(t);
+    for (const joiner of ['; ', ' && ', '\n']) {
+        const task = begin(user('Проверь тесты и покажи git diff.'));
+        check(task, root, 'npm test');
+        check(task, root, ['git status --short', 'git diff --stat', 'git diff'].join(joiner));
+        assert.equal(outcome(task, root), 'pass');
+    }
+    for (const cmd of ['npm test; git diff', 'git diff; git status', 'git diff --output text.txt',
+        'git status --short || git diff', 'git show; node format.mjs; git diff']) {
+        const task = begin(user('Покажи git diff.'));
+        check(task, root, cmd);
+        assert.equal(outcome(task, root), 'retry', cmd);
+    }
+});
+
+test('Проверка не остаётся актуальной после перенаправления diff в файл', t => {
+    const root = directory(t);
+    const task = begin(user('Запусти npm test.'));
+    check(task, root, 'npm test');
+    check(task, root, 'git diff --output file.txt');
+    assert.equal(outcome(task, root), 'retry');
+});
+
+test('Повторная правка того же файла с уточнённым путём снимает старую ошибку', t => {
+    const root = directory(t);
+    const task = begin(user('Исправь ошибку в lib.ts.'));
+    call(task, root, 'edit', {path:'./lib.ts'}, {isError:true});
+    write(task, root, 'lib.ts','изменение');
+    check(task, root);
+    assert.equal(outcome(task, root), 'pass');
+});
+
+test('Литеральный путь с пробелом распознаётся как один файл, остальные аргументы остаются значимыми', t => {
+    const root = directory(t);
+    const task = begin(user('Запусти «node --test "tests/my case.test.ts"».'));
+    check(task,root,'node --test tests/my case.test.ts');
+    assert.equal(outcome(task, root), 'retry');
+    check(task,root,"node --test 'tests/my case.test.ts'");
+    assert.equal(outcome(task, root), 'pass');
+    assert.equal(commandInfo('node --test "a.js'), undefined);
+});
+
+test('Успешная последовательность проверок с && учитывается целиком, неуспешная требует повторной проверки', t => {
+    const root = directory(t);
+    const cmd = 'npm test && npm run build';
+    const task = begin(user('Запусти npm test и npm run build.'));
+    check(task,root,cmd,1);
+    assert.equal(outcome(task, root), 'retry');
+    check(task,root,cmd);
+    assert.equal(outcome(task, root), 'pass');
+    const other = begin(user('Запусти npm test и npm run build.'));
+    check(other, root, 'npm test; npm run build');
+    assert.equal(outcome(other,root), 'retry');
+    check(other, root, 'npm test || true && npm run build');
+    assert.equal(outcome(other,root), 'retry');
+    check(other, root, cmd,0,'# pass 1\n# fail 2');
+    assert.equal(outcome(other,root), 'retry');
+    check(other, root, 'npm test');
+    check(other, root, 'npm run build');
+    assert.equal(outcome(other,root), 'pass');
+});
+
+test('Возврат к исходному содержимому в конце задачи не подтверждает исправление', t => {
+    const root = directory(t);
+    writeFileSync(join(root,'app.js'),'original');
+    const task = begin(user('Исправь app.js и запусти npm test.'));
+    write(task, root,'./app.js','experiment');
+    const snapshot = restore([{type:'custom',customType:type,data:task}]);
+    write(snapshot,root,'app.js','original');
+    check(snapshot,root,'npm test');
+    assert.equal(outcome(snapshot,root),'retry');
+    write(snapshot,root,'app.js','fixed');
+    check(snapshot,root,'npm test');
+    assert.equal(outcome(snapshot,root),'pass');
+});
+
+test('После отмены всех правок извне нет подтверждения даже с повторным запуском', t => {
+    const root = directory(t);
+    const name = join(root,'app.js');
+    writeFileSync(name,'original');
+    const task = begin(user('Исправь app.js.'));
+    write(task,root,'app.js','edit');
+    writeFileSync(name,'original');
+    check(task,root);
+    assert.equal(outcome(task,root),'retry');
+});
+
+test('Поручение выполнить расчёт или перевод не требует запуска оболочки', () => {
+    for (const prompt of ['Выполни расчёт в чате. 12 + 7.', 'Выполни перевод этого отрывка без инструментов.',
+        'Выполни задание по данным сообщения. Отсортируй числа 5 и 2.']) {
+        const task = begin(user(prompt));
+        assert.equal(task.target.run,false,prompt);
+    }
+    for (const prompt of ['Выполни «npm test».', 'Выполни проверку.', 'Выполни команду.']) {
+        assert.equal(begin(user(prompt)).target.run,true,prompt);
+    }
+});
+
+test('Отдельно запрошенный просмотр git diff сам удовлетворяет поручение', t => {
+    const root = directory(t);
+    const task = begin(user('Выполни git diff.'));
+    assert.equal(outcome(task,root),'retry');
+    check(task,root,'git diff');
+    assert.equal(outcome(task,root),'pass');
+});
+
+test('Запрет запуска приложения не отменяет проверки кода и не разрешает запуск вместо них', t => {
+    const root = directory(t);
+    for (const prompt of ['Исправь код. Не запускай браузер.', 'Исправь код без запуска Blender.']) {
+        const task = begin(user(prompt));
+        write(task,root,'main.ts',prompt);
+        assert.equal(outcome(task,root),'retry');
+        check(task,root,'node --check main.ts');
+        assert.equal(outcome(task,root),'pass');
+    }
+    for (const prompt of ['Исправь код без запуска тестов.', 'Исправь код. Ничего не запускай.',
+        'Исправь код. Не выполняй команды.', 'Исправь код, не запускай npm test.']) {
+        const task = begin(user(prompt));
+        write(task,root,'main.ts',prompt);
+        assert.equal(outcome(task,root,'Исправил код. Проверки не запускал.'),'pass');
+    }
+});
+
+test('Итог проверки diff требуется повторно после скрипта с неизвестным действием', t => {
+    const root = directory(t);
+    const task = begin(user('Покажи git diff.'));
+    check(task,root,'git diff');
+    check(task,root,'node format.js');
+    assert.equal(outcome(task,root),'retry');
+    check(task,root,'git diff');
+    assert.equal(outcome(task,root),'pass');
+});
+
+test('Распознаёт biome, oxlint, oxfmt --check, check:*, build:*, playwright test и локальные check-скрипты с путём', () => {
+    for (const cmd of ['biome check .', 'biome lint src', 'oxlint .', 'oxfmt --check .', 'pnpm check:types', 'pnpm check:ui',
+        'pnpm run build:only', 'npx playwright test',
+        'node E:/DEV/skills/skills/svelte-ui-craft/scripts/check-svelte-ui.mjs src']) {
+        assert.ok(commandInfo(cmd), cmd);
+    }
+    assert.equal(commandInfo('pnpm run build:only').build, true);
+    assert.equal(commandInfo('npx playwright test').tests, true);
+    assert.equal(commandInfo('biome format --write .'), undefined);
+    assert.equal(commandInfo('oxfmt .'), undefined);
+    assert.deepEqual(requestedCommands('Запусти pnpm check:ui, biome check . и oxlint.'), ['pnpm check:ui', 'biome check', 'oxlint']);
+});
+
+test('Anti-Loop Guard перехватывает повтор одного сбоя без правки и сбрасывается после правки', t => {
+    const root = directory(t);
+    const task = begin(user('Исправь ошибку и запусти npm test.'));
+    check(task, root, 'npm test', 1, '1 failed');
+    assert.equal(task.loopWarning, null);
+    check(task, root, 'npm test', 1, '1 failed');
+    assert.ok(task.loopWarning);
+    assert.equal(task.loopWarning.count, 2);
+
+    const lastTool = { role: 'toolResult', toolName: 'bash', toolCallId: 't2', isError: true, content: [{ type: 'text', text: '1 failed' }] };
+    const projected = project([lastTool], [], task);
+    assert.match(JSON.stringify(projected[0].content), /повтор неуспешного вызова/);
+    assert.equal(lastTool.content.length, 1);
+
+    write(task, root, 'app.ts', 'fixed');
+    assert.equal(task.loopWarning, null);
+    check(task, root, 'npm test', 1, '1 failed');
+    assert.equal(task.loopWarning, null);
+});
+
+test('preserveQwenPrefix удерживает effort в прогретой сессии Qwen4 через reasoning_budget_tokens и ставит session_id', t => {
+    const qwen = { id: 'qwen4-unbound' };
+    const glimmer = { id: 'glimmer-df' };
+    const payload = {
+        reasoning_effort: 'low',
+        messages: [{ role: 'system', content: 'sys' }, user('1'), { role: 'assistant', content: 'ok' }, user('2')],
+    };
+    const kept = preserveQwenPrefix(payload, qwen, 'high', 'pi-abc');
+    assert.equal(kept.reasoning_effort, 'high');
+    assert.equal(kept.reasoning_budget_tokens, 768);
+    assert.equal(kept.session_id, 'pi-abc');
+    assert.equal(preserveQwenPrefix(payload, glimmer, 'high', 'pi-abc'), payload);
+    assert.equal(preserveQwenPrefix({ ...payload, reasoning_effort: 'none' }, qwen, 'high').reasoning_effort, 'none');
+    assert.equal(preserveQwenPrefix({ ...payload, reasoning_budget_tokens: 256 }, qwen, 'high').reasoning_effort, 'low');
+    const short = { ...payload, messages: [{ role: 'system', content: 's' }, user('1')] };
+    assert.equal(preserveQwenPrefix(short, qwen, 'high'), short);
+    const root = directory(t);
+    rememberQwenSession('pi-abc', root);
+    assert.equal(fingerprint(root, 'glimmer-5070ti/active-qwen4-session.txt') !== null, true);
+});
+
+test('Фоновые запуски без инструментов, координатор Orca и почта воркеров не требуют прямых правок', t => {
+    const root = directory(t);
+    const tidy = begin(user('Tidy-up: tidy your memory. You have no tools in this run. Запусти npm test.'), undefined, false, { noTools: true });
+    assert.equal(reviewing(tidy), false);
+    assert.equal(outcome(tidy, root, 'Память обновлена.'), 'pass');
+
+    const coord = begin(user('Исправь баги в проекте и прогони тесты.'), undefined, false, { coordinator: true });
+    assert.equal(reviewing(coord), false);
+    assert.equal(outcome(coord, root, 'Запустил воркера.'), 'pass');
+
+    const inherited = begin(user('Исправь код.'));
+    const healed = begin(user('Как у нас дела, сколько ещё примерно ждать?', 2), inherited, true, { coordinator: true });
+    assert.equal(healed.target.change, false);
+    assert.equal(outcome(healed, root, 'Воркер ещё работает.'), 'pass');
+
+    const mail = begin(user('──── From: STRUCTWORKER_1 (escalation) ────\nSubject: Worker failed\n\nИсправь баг и запусти npm test.'));
+    assert.equal(mail.target.change, false);
+    assert.equal(mail.target.run, false);
+    assert.equal(outcome(mail, root, 'Перезапускаю воркера.'), 'pass');
+
+    const notice = begin(user('[Orca: Item 17 is In progress: реализуй фичу и прогони тесты.]'));
+    assert.equal(notice.target.change, false);
+    assert.equal(notice.target.run, false);
+});
+
+test('Распознаёт python verify/test-скрипты с timeout и полным путём, а коммит и отчёт Orca не сбрасывают проверку', t => {
+    const root = directory(t);
+    for (const cmd of [
+        'python .multitool/verify_current.py',
+        'python .multitool/verify_current.py 2>/dev/null',
+        'timeout 120 python .multitool/verify_current.py',
+        'timeout 120 "/c/Program Files/Python314/python" .multitool/verify_current.py 2>&1',
+        'python3 tests/test_physics.py',
+    ]) {
+        assert.ok(commandInfo(cmd), cmd);
+    }
+    assert.equal(codeFile('.gitignore'), false);
+    assert.equal(codeFile('C:/repo/.gitignore'), false);
+    assert.equal(codeFile('web/js/game.js'), true);
+
+    assert.equal(harmless('git add web/js/game.js && git commit -m "fix: a -> b"'), true);
+    assert.equal(harmless('orca orchestration send --from orca_session_id:1 --type worker_done --body \'ok -> done\''), true);
+    assert.equal(harmless('git -C E:/DEV/repo status --porcelain; git log --oneline -4'), true);
+    assert.equal(harmless('node format.mjs'), false);
+    assert.equal(harmless('git diff --output out.txt'), false);
+    assert.equal(harmless('echo x > web/js/game.js'), false);
+
+    const task = begin(user('Исправь web/js/game.js.'));
+    mkdirSync(join(root, 'web/js'), { recursive: true });
+    write(task, root, 'web/js/game.js', 'console.log(1);');
+    // Запись временного файла вне проекта не должна портить task.errors.
+    const extTemp = join(tmpdir(), 'glimmer-ext-note-' + process.pid + '.txt');
+    t.after(() => rmSync(extTemp, { force: true }));
+    call(task, root, 'write', { path: extTemp }, {}, () => writeFileSync(extTemp, 'body'));
+    assert.equal(task.errors.length, 0);
+
+    check(task, root, 'timeout 120 python .multitool/verify_current.py 2>/dev/null', 0, 'PASS all');
+    check(task, root, 'git add web/js/game.js && git commit -m "fix"', 0, '');
+    check(task, root, 'orca orchestration send --from orca_session_id:1 --type worker_done --body "ok"', 0, '');
+    assert.equal(outcome(task, root, 'Исправил и проверил.'), 'pass');
+
+    const ignoreOnly = begin(user('Обнови .gitignore и docs/ACCEPTANCE.md.'));
+    mkdirSync(join(root, 'docs'), { recursive: true });
+    write(ignoreOnly, root, '.gitignore', '*.tmp\n');
+    write(ignoreOnly, root, 'docs/ACCEPTANCE.md', 'ok\n');
+    assert.equal(outcome(ignoreOnly, root, 'Готово.'), 'pass');
+
+    // Неудачный read (например, ENOENT по временному скриншоту) не блокирует завершение read-only задачи,
+    // но повтор одного и того же сбоя по-прежнему включает Anti-Loop Guard.
+    const ro = begin(user('Только анализ. Проверь причину разрыва фона.'));
+    call(ro, root, 'read', { path: 'missing.png' }, { isError: true });
+    assert.equal(ro.errors.length, 0);
+    assert.equal(ro.loopWarning, null);
+    call(ro, root, 'read', { path: 'missing.png' }, { isError: true });
+    assert.ok(ro.loopWarning);
+    call(ro, root, 'read', { path: 'docs/ACCEPTANCE.md' }, { isError: false });
+    assert.equal(ro.loopWarning, null);
+    assert.equal(outcome(ro, root, 'Причина найдена.'), 'pass');
+});

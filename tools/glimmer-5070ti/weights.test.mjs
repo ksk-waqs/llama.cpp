@@ -4,7 +4,7 @@ import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { mkdtemp, mkdir, writeFile, readFile, rm } from 'node:fs/promises';
-import { resolveWeight } from './weights.mjs';
+import { resolveOptionalCvec, resolveWeight, uncensored } from './weights.mjs';
 
 const body = Buffer.from('GGUFtest');
 const cacheName = 'models--unsloth--Muse-Glimmer-1.5-30B-GGUF';
@@ -133,4 +133,40 @@ test('do not loop or publish on a stalled transfer', async t => {
   }), /Stalled/);
   assert.equal(attempts, 1);
   await assert.rejects(readFile(path), { code: 'ENOENT' });
+});
+
+test('custom repo and revision resolve uncensored adapter independently of base repo', async t => {
+  const { env } = await setup(t);
+  const custom = {
+    ...uncensored,
+    filename: 'uncensored-test.gguf',
+    bytes: body.length,
+    sha256: spec.sha256,
+  };
+  let requestedUrl = '';
+  const resolved = await resolveWeight(custom, env, async (url, part) => {
+    requestedUrl = url;
+    await put(part, body);
+  });
+  assert.equal(requestedUrl, 'https://huggingface.co/' + uncensored.repo + '/resolve/' + uncensored.revision + '/uncensored-test.gguf');
+  assert.equal(resolved, join(env.GLIMMER_WEIGHTS, 'uncensored-test.gguf'));
+  assert.equal(await resolveWeight(custom, env, noNetwork), resolved);
+});
+
+test('GLIMMER_OFFLINE=1 blocks network downloads and still resolves local verified weights', async t => {
+  const { env, path } = await setup(t);
+  env.GLIMMER_OFFLINE = '1';
+  await assert.rejects(resolveWeight(spec, env, noNetwork), /GLIMMER_OFFLINE=1/);
+  await put(path);
+  assert.equal(await resolveWeight(spec, env, noNetwork), path);
+});
+
+test('resolveOptionalCvec picks up local partner vector and respects GLIMMER_CVEC=off', async t => {
+  const { env } = await setup(t);
+  assert.equal(await resolveOptionalCvec(env), undefined);
+  const cvecPath = join(env.GLIMMER_WEIGHTS, 'Muse-Glimmer-1.5-30B-Partner-CVec.gguf');
+  await put(cvecPath);
+  assert.equal(await resolveOptionalCvec(env), cvecPath);
+  assert.equal(await resolveOptionalCvec({ ...env, GLIMMER_CVEC: 'off' }), undefined);
+  await assert.rejects(resolveOptionalCvec({ ...env, GLIMMER_CVEC: cvecPath + '.missing' }), /Control vector not found/);
 });

@@ -22,13 +22,33 @@ export function accountPath(value, home = homedir()) {
     return resolve(value);
 }
 
-export function provider(id = 'glimmer-df', baseUrl = 'http://127.0.0.1:9931/v1', contextWindow = 32768, maxTokens = 8192) {
+export function legacyProvider(id = 'glimmer-df', baseUrl = 'http://127.0.0.1:9931/v1', contextWindow = 32768, maxTokens = 8192) {
     return {
         baseUrl, api: 'openai-completions', apiKey: 'local',
         compat: { supportsStore: false, supportsStrictMode: false, maxTokensField: 'max_tokens',
             supportsReasoningEffort: true, thinkingFormat: 'openai' },
         models: [{ id, contextWindow, maxTokens, reasoning: true, input: ['text'],
             thinkingLevelMap: { off: null, minimal: null, xhigh: 'xhigh' } }],
+    };
+}
+
+export function provider(id = 'glimmer-df', baseUrl = 'http://127.0.0.1:9931/v1', contextWindow = 131072, maxTokens = 16384) {
+    const qwenMap = { off: 'none', minimal: 'low', low: 'low', medium: 'high', high: 'high', xhigh: 'xhigh', max: 'xhigh' };
+    const models = [{
+        id, contextWindow, maxTokens, reasoning: true, input: ['text', 'image'],
+        thinkingLevelMap: id === 'qwen4-unbound' ? qwenMap : { off: 'none', minimal: 'low', xhigh: 'xhigh' },
+    }];
+    if (id === 'glimmer-df') {
+        models.push({
+            id: 'qwen4-unbound', contextWindow: 262144, maxTokens: 16384, reasoning: true, input: ['text', 'image'],
+            thinkingLevelMap: qwenMap,
+        });
+    }
+    return {
+        baseUrl, api: 'openai-completions', apiKey: 'local',
+        compat: { supportsStore: false, supportsStrictMode: false, maxTokensField: 'max_tokens',
+            supportsReasoningEffort: true, thinkingFormat: 'openai' },
+        models,
     };
 }
 
@@ -41,26 +61,33 @@ async function current(path) {
     }
 }
 
-async function prepare(root, filename, keys, value) {
+async function prepare(root, filename, entries) {
     const path = join(root, filename);
     const original = await current(path);
     let data;
     try { data = original === undefined ? {} : JSON.parse(original.replace(/^\uFEFF/, '')); }
     catch { throw Error('Cannot parse ' + filename + ' as JSON. No changes made.'); }
-    let target = data;
-    for (const key of keys) {
-        if (!target || typeof target !== 'object' || Array.isArray(target)) throw Error('Invalid object in ' + filename);
-        if (key === keys.at(-1)) {
-            if (Object.hasOwn(target, key)) {
-                if (isDeepStrictEqual(target[key], value)) return null;
-                throw Error('Existing entry ' + key + ' was left unchanged in ' + filename);
+    let modified = false;
+    for (const [keys, value, upgradable = []] of entries) {
+        let target = data;
+        for (const key of keys) {
+            if (!target || typeof target !== 'object' || Array.isArray(target)) throw Error('Invalid object in ' + filename);
+            if (key === keys.at(-1)) {
+                if (Object.hasOwn(target, key)) {
+                    if (isDeepStrictEqual(target[key], value)) continue;
+                    if (!upgradable.some(prev => isDeepStrictEqual(target[key], prev))) {
+                        throw Error('Existing entry ' + key + ' was left unchanged in ' + filename);
+                    }
+                }
+                target[key] = value;
+                modified = true;
+            } else {
+                if (!Object.hasOwn(target, key)) target[key] = {};
+                target = target[key];
             }
-            target[key] = value;
-        } else {
-            if (!Object.hasOwn(target, key)) target[key] = {};
-            target = target[key];
         }
     }
+    if (!modified) return null;
     return { path, original, contents: JSON.stringify(data, null, 2) + '\n' };
 }
 
@@ -96,10 +123,17 @@ async function replace(path, expected, contents) {
 }
 
 export async function configure(root, backups = join(process.env.LOCALAPPDATA || homedir(), 'glimmer-5070ti', 'pi-backups')) {
+    const prev32kProvider = provider('glimmer-df', 'http://127.0.0.1:9931/v1', 32768, 8192);
     const changes = (await Promise.all([
-        prepare(root, 'models.json', ['providers','glimmer-local'], provider()),
-        prepare(root, 'settings.json', ['compaction','modelOverrides','glimmer-local/glimmer-df'],
-            { reserveTokens: 8192, keepRecentTokens: 8192 }),
+        prepare(root, 'models.json', [
+            [['providers', 'glimmer-local'], provider(), [legacyProvider(), prev32kProvider]],
+        ]),
+        prepare(root, 'settings.json', [
+            [['compaction', 'modelOverrides', 'glimmer-local/glimmer-df'],
+                { reserveTokens: 12288, keepRecentTokens: 24576 },
+                [{ reserveTokens: 8192, keepRecentTokens: 8192 }]],
+            [['compaction', 'modelOverrides', 'glimmer-local/qwen4-unbound'], { reserveTokens: 16384, keepRecentTokens: 32768 }],
+        ]),
     ])).filter(Boolean);
     const locked = [], applied = [];
     try {
