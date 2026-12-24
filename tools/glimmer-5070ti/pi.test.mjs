@@ -90,3 +90,34 @@ test('параллельно созданный файл остаётся у в�
     assert.equal(await readFile(settings, 'utf8'), external);
     assert.deepEqual((await readdir(account)).sort(), ['models.json', 'settings.json']);
 });
+
+test('обновляет тюнингованные параметры glimmer-local без ошибки конфликта, но защищает чужой baseUrl', async t => {
+    const { account, backups, models, settings } = await fixture(t);
+    await writeFile(models, JSON.stringify({
+        providers: {
+            'glimmer-local': {
+                baseUrl: 'http://127.0.0.1:9931/v1',
+                api: 'openai-completions',
+                apiKey: 'local',
+                models: [{ id: 'glimmer-df', contextWindow: 65536, maxTokens: 4096 }],
+            },
+        },
+    }));
+    await writeFile(settings, JSON.stringify({
+        compaction: { modelOverrides: { 'glimmer-local/glimmer-df': { reserveTokens: 10000, keepRecentTokens: 20000 } } },
+    }));
+    await configure(account, backups);
+    const updated = JSON.parse(await readFile(models, 'utf8'));
+    assert.equal(updated.providers['glimmer-local'].models[0].contextWindow, 131072);
+
+    await writeFile(models, JSON.stringify({
+        providers: {
+            'glimmer-local': {
+                baseUrl: 'http://example.com/v1',
+                api: 'openai-completions',
+                models: [{ id: 'glimmer-df' }],
+            },
+        },
+    }));
+    await assert.rejects(configure(account, backups), /unchanged/);
+});

@@ -75,7 +75,10 @@ async function prepare(root, filename, entries) {
             if (key === keys.at(-1)) {
                 if (Object.hasOwn(target, key)) {
                     if (isDeepStrictEqual(target[key], value)) continue;
-                    if (!upgradable.some(prev => isDeepStrictEqual(target[key], prev))) {
+                    const allowed = typeof upgradable === 'function'
+                        ? upgradable(target[key])
+                        : upgradable.some(prev => isDeepStrictEqual(target[key], prev));
+                    if (!allowed) {
                         throw Error('Existing entry ' + key + ' was left unchanged in ' + filename);
                     }
                 }
@@ -122,17 +125,34 @@ async function replace(path, expected, contents) {
     }
 }
 
+export function isOwnedGlimmerProvider(entry) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return false;
+    if (entry.baseUrl !== 'http://127.0.0.1:9931/v1' || entry.api !== 'openai-completions') return false;
+    if (entry.apiKey !== undefined && entry.apiKey !== 'local') return false;
+    if (!Array.isArray(entry.models) || !entry.models.length) return false;
+    return entry.models.every(m => m && typeof m === 'object' &&
+        (m.id === 'glimmer-df' || m.id === 'qwen4-unbound'));
+}
+
+export function isOwnedCompactionOverride(entry) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return false;
+    const keys = Object.keys(entry);
+    if (!keys.length || !keys.every(k => k === 'reserveTokens' || k === 'keepRecentTokens')) return false;
+    return keys.every(k => Number.isSafeInteger(entry[k]) && entry[k] > 0);
+}
+
 export async function configure(root, backups = join(process.env.LOCALAPPDATA || homedir(), 'glimmer-5070ti', 'pi-backups')) {
-    const prev32kProvider = provider('glimmer-df', 'http://127.0.0.1:9931/v1', 32768, 8192);
     const changes = (await Promise.all([
         prepare(root, 'models.json', [
-            [['providers', 'glimmer-local'], provider(), [legacyProvider(), prev32kProvider]],
+            [['providers', 'glimmer-local'], provider(), isOwnedGlimmerProvider],
         ]),
         prepare(root, 'settings.json', [
             [['compaction', 'modelOverrides', 'glimmer-local/glimmer-df'],
                 { reserveTokens: 12288, keepRecentTokens: 24576 },
-                [{ reserveTokens: 8192, keepRecentTokens: 8192 }]],
-            [['compaction', 'modelOverrides', 'glimmer-local/qwen4-unbound'], { reserveTokens: 16384, keepRecentTokens: 32768 }],
+                isOwnedCompactionOverride],
+            [['compaction', 'modelOverrides', 'glimmer-local/qwen4-unbound'],
+                { reserveTokens: 16384, keepRecentTokens: 32768 },
+                isOwnedCompactionOverride],
         ]),
     ])).filter(Boolean);
     const locked = [], applied = [];

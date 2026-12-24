@@ -29,26 +29,28 @@ export default function glimmer(pi) {
     pi.on('model_select', resetSession);
     pi.on('before_agent_start', (event, ctx) => {
         reset();
-        if (!local(ctx.model)) return;
+        if (!local(ctx?.model)) return;
         active = true;
         directory = ctx.cwd;
-        const selected = event.systemPromptOptions?.selectedTools;
+        const sysPrompt = typeof event?.systemPrompt === 'string' ? event.systemPrompt : '';
+        const selected = event?.systemPromptOptions?.selectedTools;
         noTools = (Array.isArray(selected) && selected.length === 0) ||
-            /\bYou have no tools in this run\b/i.test(event.prompt ?? '');
-        coordinator = /\*\*Delegate code work to workers:\*\*|You are a coordinator:\s*hand repo code work/i.test(event.systemPrompt ?? '');
-        previous = restore(ctx.sessionManager.getBranch());
-        if (event.systemPrompt.includes('<skills>')) compactSkills(event.systemPromptOptions, event.prompt ?? '');
+            /\bYou have no tools in this run\b/i.test(event?.prompt ?? '');
+        coordinator = /\*\*Delegate code work to workers:\*\*|You are a coordinator:\s*hand repo code work/i.test(sysPrompt);
+        const branch = ctx?.sessionManager?.getBranch?.() ?? [];
+        previous = restore(branch);
+        if (sysPrompt.includes('<skills>')) compactSkills(event?.systemPromptOptions, event?.prompt ?? '');
     });
     pi.on('message_start', ({ message }, ctx) => {
-        if (!active || !local(ctx.model) || message.role !== 'user') return;
+        if (!active || !local(ctx?.model) || message?.role !== 'user') return;
         task = begin(message, task ?? previous, delivered, { noTools, coordinator });
         delivered = true;
         decision = undefined;
     });
     pi.on('context', (event, ctx) => {
-        if (!active || !local(ctx.model)) return;
+        if (!active || !local(ctx?.model)) return;
         task ??= previous;
-        if (task) return { messages: project(event.messages, ctx.sessionManager.getBranch(), task) };
+        if (task) return { messages: project(event.messages, ctx?.sessionManager?.getBranch?.() ?? [], task) };
     });
 
     // Родной клиент Pi сохраняет авторизацию, шаблон, параметры модели и отмену.
@@ -102,10 +104,11 @@ export default function glimmer(pi) {
         const entries = [...event.entries, { type: 'custom', customType: type, data: structuredClone(task) }];
         // После ответа на служебное напоминание исключаем из будущих запросов
         // временную пару целиком. Исходный журнал с фактами проверки остаётся.
-        for (const { sourceEntry: entry, messages } of event.context.contextEntries) {
-            if (!messages.length || entry.type !== 'custom_message' || entry.customType !== repair) continue;
-            const pair = event.context.contextEntries.find(x => x.sourceEntry.id === entry.details?.notice);
-            if (pair?.sourceEntry.message?.role === 'assistant' && pair.messages.length &&
+        const contextEntries = Array.isArray(event?.context?.contextEntries) ? event.context.contextEntries : [];
+        for (const { sourceEntry: entry, messages } of contextEntries) {
+            if (!messages?.length || entry?.type !== 'custom_message' || entry.customType !== repair) continue;
+            const pair = contextEntries.find(x => x.sourceEntry?.id === entry.details?.notice);
+            if (pair?.sourceEntry?.message?.role === 'assistant' && pair.messages?.length &&
                 pair.sourceEntry.message.content.every(item => item.type !== 'toolCall')) {
                 entries.push({ type: 'context_edit', targetId: pair.sourceEntry.id, replacement: null });
             }

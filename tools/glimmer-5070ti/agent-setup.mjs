@@ -93,6 +93,35 @@ async function move(from, to) {
     await fs.rename(from, to);
 }
 
+async function pruneBackups(storage, keep = 10) {
+    if (!await directory(storage)) return;
+    const entries = (await fs.readdir(storage, { withFileTypes: true }))
+        .filter(e => e.isDirectory() && /^\d+-[a-f0-9-]{36}$/i.test(e.name))
+        .map(e => e.name)
+        .sort();
+    if (entries.length <= keep) return;
+    for (const old of entries.slice(0, entries.length - keep)) {
+        await fs.rm(join(storage, old), { recursive: true, force: true }).catch(() => {});
+    }
+}
+
+// Автосинхронизация при старте Glimmer: обновляет установленное расширение при изменении исходников
+// и ставит его на чистом профиле, но не включает обратно после ручного `disable`.
+export async function syncExtension(root = accountPath(process.env.PI_CODING_AGENT_DIR)) {
+    root = resolve(root);
+    const target = join(root, 'extensions', 'glimmer-local');
+    const storage = join(root, 'glimmer-local-backups');
+    if (await directory(storage) && await info(join(storage, 'pending'))) return { state: 'занято', target };
+    const current = await snapshot(target);
+    if (!current) {
+        if (await directory(storage)) return { state: 'отключено', target };
+        return setup('install', root);
+    }
+    const next = await snapshot(source, true);
+    if (next.stamp === current.stamp) return { state: 'уже установлено', target };
+    return setup('install', root);
+}
+
 export async function setup(command, root = accountPath(process.env.PI_CODING_AGENT_DIR)) {
     if (!['install', 'status', 'disable'].includes(command)) throw Error(usage);
     root = resolve(root);
@@ -158,6 +187,7 @@ export async function setup(command, root = accountPath(process.env.PI_CODING_AG
         throw Error(e.message + ' Материалы незавершённой операции: ' + failed + saved);
     }
     const state = !install ? 'отключено' : current ? 'обновлено' : 'установлено';
+    if (install) await pruneBackups(storage);
     return { state, target, backup: current ? join(archive, 'glimmer-local') : undefined };
 }
 

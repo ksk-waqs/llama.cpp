@@ -776,3 +776,23 @@ test('Распознаёт python verify/test-скрипты с timeout и по�
     assert.equal(ro.loopWarning, null);
     assert.equal(outcome(ro, root, 'Причина найдена.'), 'pass');
 });
+
+test('Защита от смены формата Pi в compactSkills, дедупликация повторных снимков и очистка шума Crashpad', () => {
+    assert.doesNotThrow(() => compactSkills(undefined));
+    assert.doesNotThrow(() => compactSkills({}));
+    assert.doesNotThrow(() => compactSkills({ skills: null, sections: null }));
+
+    const task = begin(user('Проверь скриншоты.'));
+    const imgData = 'A'.repeat(5000);
+    const shot1 = { role: 'toolResult', toolName: 'read', toolCallId: 's1', content: [{ type: 'image', data: imgData, mimeType: 'image/png' }] };
+    const shot2 = { role: 'toolResult', toolName: 'read', toolCallId: 's2', content: [{ type: 'image', data: imgData, mimeType: 'image/png' }] };
+    const bashCrashpad = {
+        role: 'toolResult', toolName: 'bash', toolCallId: 'b1',
+        content: [{ type: 'text', text: '[1224/001129.334:ERROR:third_party\\crashpad\\crashpad\\util\\win\\registration_protocol_win.cc:108] CreateFile: err\r\ndispatchId=ctx_1 state=ready' }],
+    };
+    const projected = project([shot1, shot2, bashCrashpad], undefined, task);
+    assert.equal(projected[0], shot1);
+    assert.equal(projected[1].content[0].type, 'text');
+    assert.match(projected[1].content[0].text, /повтор снимка/);
+    assert.equal(projected[2].content[0].text, 'dispatchId=ctx_1 state=ready');
+});

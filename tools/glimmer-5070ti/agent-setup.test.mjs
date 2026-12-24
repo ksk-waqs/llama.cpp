@@ -32,14 +32,14 @@ async function fixture(t) {
     for (const [name, value] of Object.entries(fixtures)) await fs.writeFile(join(source, name), value);
     const configure = local => fs.writeFile(models, '\uFEFF' + JSON.stringify({ providers: { 'glimmer-local': local } }) + '\r\n');
     await configure(provider());
-    const { setup } = await import(pathToFileURL(installer));
+    const { setup, syncExtension } = await import(pathToFileURL(installer));
     const run = command => setup(command, root);
     const cli = (...args) => promisify(execFile)(process.execPath, [installer, ...args], {
         cwd: tmp, windowsHide: true, timeout: 15000,
         env: { HOME: tmp, USERPROFILE: tmp, APPDATA: tmp, LOCALAPPDATA: tmp, PI_CODING_AGENT_DIR: root,
             SystemRoot: process.env.SystemRoot, TEMP: tmp, TMP: tmp, TMPDIR: tmp },
     });
-    return { tmp, source, root, target, storage, models, configure, run, cli };
+    return { tmp, source, root, target, storage, models, configure, run, sync: () => syncExtension(root), cli };
 }
 
 test('CLI выбирает PI_CODING_AGENT_DIR, не трогает конфиги и не устанавливает тесты', async t => {
@@ -205,3 +205,14 @@ for (const occupied of [false, true]) {
         await assert.rejects(fs.stat(join(storage, 'pending')), { code: 'ENOENT' });
     });
 }
+
+test('syncExtension автоматически ставит и обновляет расширение, но уважает ручной disable', async t => {
+    const { source, target, run, sync } = await fixture(t);
+    assert.equal((await sync()).state, 'установлено');
+    assert.equal((await sync()).state, 'уже установлено');
+    await fs.writeFile(join(source, 'checks.mjs'), 'export const check = 2;\n');
+    assert.equal((await sync()).state, 'обновлено');
+    assert.equal(await fs.readFile(join(target, 'checks.mjs'), 'utf8'), 'export const check = 2;\n');
+    await run('disable');
+    assert.equal((await sync()).state, 'отключено');
+});

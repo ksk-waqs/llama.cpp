@@ -5,7 +5,7 @@ import { once } from 'node:events';
 import { createServer } from 'node:net';
 import { request as httpRequest } from 'node:http';
 import { createWriteStream, existsSync } from 'node:fs';
-import { mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
+import { mkdir, readdir, readFile, rename, rm, unlink, writeFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { isDeepStrictEqual, parseArgs } from 'node:util';
 import { pathToFileURL } from 'node:url';
@@ -811,6 +811,23 @@ export async function triggerAnswerNow(targetId, root = process.env.LOCALAPPDATA
     return await post('/v1/answer_now', body, 5000);
 }
 
+export async function pruneRunFolders(directory = work, keep = 15) {
+    let entries;
+    try { entries = await readdir(directory, { withFileTypes: true }); }
+    catch (e) { if (e.code === 'ENOENT') return 0; throw e; }
+    const runs = entries
+        .filter(e => e.isDirectory() && /^\d{4}-\d{2}-\d{2}T[\d.-]+Z$/.test(e.name))
+        .map(e => e.name)
+        .sort();
+    if (runs.length <= keep) return 0;
+    let removed = 0;
+    for (const old of runs.slice(0, runs.length - keep)) {
+        await rm(join(directory, old), { recursive: true, force: true }).catch(() => {});
+        removed++;
+    }
+    return removed;
+}
+
 export async function main([action, ...args], { signal, onStage } = {}) {
     if (!action || action === '--help') return console.log(usage);
     const { values, positionals: [arg, ...extra] } = parseArgs({
@@ -872,6 +889,7 @@ export async function main([action, ...args], { signal, onStage } = {}) {
     if (process.platform !== 'win32') throw Error('Use native Windows for the RTX 5070 Ti runner');
     const { uuid, gpu } = device();
     console.log(gpu);
+    await pruneRunFolders(work, 15).catch(() => {});
     const folder = join(work, timestamp());
     await mkdir(folder, { recursive: true });
     if (action === 'verify') {

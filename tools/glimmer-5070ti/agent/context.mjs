@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { lstatSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { repair, textOf } from './task.mjs';
@@ -70,7 +71,9 @@ function escape(value) {
 // Сжимаем повторяющиеся пути и разметку, оставляем все доступные названия.
 // Каталог не зависит от текста текущего хода, чтобы не сбрасывать KV-кэш префикса.
 export function compactSkills(options, _prompt = '') {
-    const skills = options.skills.filter(skill => !skill.disableModelInvocation);
+    if (!options || !Array.isArray(options.skills) || !options.sections || typeof options.sections !== 'object' ||
+        !Array.isArray(options.selectedTools)) return;
+    const skills = options.skills.filter(skill => skill && !skill.disableModelInvocation);
     if (skills.length < 8 || options.sections.skills || options.forceSystemPrompt ||
         !options.selectedTools.some(name => ['read', 'bash', 'powershell'].includes(name))) return;
     const groups = new Map();
@@ -90,27 +93,56 @@ export function compactSkills(options, _prompt = '') {
     options.sections.skills = lines.join('\n');
 }
 
+const crashpadNoise = /^\[[0-9/.]+:ERROR:third_party[\\/]crashpad[\\/][^\r\n]*\r?\n?/gm;
+
 // Оригиналы остаются в журнале. Первое чтение сохраняем нетронутым ради KV-кэша,
 // а повторные точные дубли в хвосте сокращаем, сохраняя каждый id и пару «вызов — ответ».
 export function project(messages, branch, task) {
+    if (!Array.isArray(messages)) return messages;
+    const safeBranch = Array.isArray(branch) ? branch : [];
     const seen = new Set();
-    const pending = new Set(task.requests);
+    const seenImages = new Set();
+    const pending = new Set(task?.requests ?? []);
     const result = [];
     for (let i = 0; i < messages.length; i++) {
         let message = messages[i];
         if (message.role === 'custom' && message.customType === repair && i !== messages.length - 1) continue;
         if (message.role === 'user') pending.delete(message.timestamp);
-        if (message.role === 'toolResult' && message.toolName === 'read' && !message.isError &&
-            message.content.length === 1 && message.content[0].type === 'text') {
-            const value = textOf(message);
-            if (value.length >= 2048) {
-                if (seen.has(value)) message = { ...message, content: [{ type: 'text', text: 'Точный повтор чтения. Полный результат уже выше в истории.' }] };
-                else seen.add(value);
+        if (message.role === 'toolResult' && !message.isError && Array.isArray(message.content)) {
+            if (message.toolName === 'read' && message.content.length === 1 && message.content[0].type === 'text') {
+                const value = textOf(message);
+                if (value.length >= 2048) {
+                    if (seen.has(value)) message = { ...message, content: [{ type: 'text', text: 'Точный повтор чтения. Полный результат уже выше в истории.' }] };
+                    else seen.add(value);
+                }
+            } else {
+                let modified = false;
+                const nextContent = message.content.map(item => {
+                    if (item?.type === 'image' && typeof item.data === 'string' && item.data.length >= 4096) {
+                        const imgHash = createHash('sha256').update(item.data).digest('hex');
+                        if (seenImages.has(imgHash)) {
+                            modified = true;
+                            return { type: 'text', text: 'Точный повтор снимка. Изображение уже выше в истории.' };
+                        }
+                        seenImages.add(imgHash);
+                        return item;
+                    }
+                    if (item?.type === 'text' && typeof item.text === 'string' && item.text.includes('third_party') && crashpadNoise.test(item.text)) {
+                        crashpadNoise.lastIndex = 0;
+                        const cleaned = item.text.replace(crashpadNoise, '');
+                        if (cleaned !== item.text) {
+                            modified = true;
+                            return { ...item, text: cleaned };
+                        }
+                    }
+                    return item;
+                });
+                if (modified) message = { ...message, content: nextContent };
             }
         }
         result.push(message);
     }
-    if (task.loopWarning && result.length) {
+    if (task?.loopWarning && result.length) {
         const last = result.at(-1);
         if (last.role === 'toolResult') {
             const note = `\n\n[glimmer-local: повтор неуспешного вызова «${task.loopWarning.label}» (${task.loopWarning.count}× без изменения файлов). Не повторяй тот же шаг — разбери причину, прочти исходник и смени подход.]`;
@@ -123,14 +155,14 @@ export function project(messages, branch, task) {
     if (pending.size) {
         // Сжатие может убрать запрос вместе со старыми ходами. Восстанавливаем его
         // из активной ветки на уровне пользователя, не повышая приоритет инструкций.
-        const compacted = branch.findLastIndex(entry => entry.type === 'compaction');
+        const compacted = safeBranch.findLastIndex(entry => entry.type === 'compaction');
         if (compacted < 0) return result;
         // Явные правки контекста Pi сохраняют приоритет, включая скрытие сообщения.
         const edits = new Map();
-        for (const entry of branch) {
+        for (const entry of safeBranch) {
             if (entry.type === 'context_edit') edits.set(entry.targetId, entry.replacement);
         }
-        const missing = branch.slice(0, compacted).filter(x => x.type === 'message' &&
+        const missing = safeBranch.slice(0, compacted).filter(x => x.type === 'message' &&
             x.message.role === 'user' && pending.has(x.message.timestamp) && edits.get(x.id) !== null);
         const texts = missing.map(x => textOf(edits.get(x.id) ?? x.message)).filter(Boolean);
         if (texts.length) {

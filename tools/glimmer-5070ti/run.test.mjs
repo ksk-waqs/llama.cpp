@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { pathToFileURL } from 'node:url';
 import { createServer } from 'node:net';
-import { allocation, basaltInstanceKey, basaltReady, checkCommit, checkPort, getLoadedEdition, instanceKey, mappedBudget, memoryBudget, memoryWarning, minimumCommitMiB, ownsListener, readCvecEnabled, readEdition, ready, resolveListenerPid, restoreSlotCache, saveCvecEnabled, saveEdition, savedProfile, saveSlotCache, selectGPU, serverEnv, serviceSignal, setLoadedEdition, stopService, triggerAnswerNow, tune, watchBasaltLoaded, watchLoaded } from './run.mjs';
+import { allocation, basaltInstanceKey, basaltReady, checkCommit, checkPort, getLoadedEdition, instanceKey, mappedBudget, memoryBudget, memoryWarning, minimumCommitMiB, ownsListener, pruneRunFolders, readCvecEnabled, readEdition, ready, resolveListenerPid, restoreSlotCache, saveCvecEnabled, saveEdition, savedProfile, saveSlotCache, selectGPU, serverEnv, serviceSignal, setLoadedEdition, stopService, triggerAnswerNow, tune, watchBasaltLoaded, watchLoaded } from './run.mjs';
 import { anyProfile, basaltConfig, childPort, editionName, isBasaltProfile, isEdition, isSupportedFtype, profile, profileEnv, profiles, preset, ranking, verdict } from './profiles.mjs';
 import { accountPath, configure, legacyProvider } from './pi.mjs';
 
@@ -599,6 +599,7 @@ test('GSQ-RCO 128K and 256K profiles, IQ3_XXS ftype validation and 128K ready ch
         'cache-type-v = q4_0',
         'cache-ram = 8192',
         'ctx-checkpoints = 6',
+        'checkpoint-min-step = 16384',
     ]) {
         assert.ok(ini128.split('\n').includes(line), line);
     }
@@ -618,6 +619,25 @@ test('GSQ-RCO 128K and 256K profiles, IQ3_XXS ftype validation and 128K ready ch
         : { default_generation_settings: { n_ctx: 131072 }, total_slots: 1, model_alias: 'glimmer-df', model_ftype: 'IQ3_XXS - 3.0625 bpw' },
         async () => {}, 131072);
     assert.equal(props128.default_generation_settings.n_ctx, 131072);
+
+    const logRoot = await mkdtemp(join(tmpdir(), 'glimmer-prune-'));
+    try {
+        await mkdir(join(logRoot, 'slot-cache'));
+        await writeFile(join(logRoot, 'edition.json'), '{}');
+        for (let i = 1; i <= 5; i++) {
+            await mkdir(join(logRoot, `2026-12-2${i}T10-00-00.000Z`));
+        }
+        assert.equal(await pruneRunFolders(logRoot, 3), 2);
+        assert.deepEqual((await readdir(logRoot)).sort(), [
+            '2026-12-23T10-00-00.000Z',
+            '2026-12-24T10-00-00.000Z',
+            '2026-12-25T10-00-00.000Z',
+            'edition.json',
+            'slot-cache',
+        ]);
+    } finally {
+        await rm(logRoot, { recursive: true, force: true });
+    }
 });
 
 test('cvec persistence, slot-cache save/restore metadata guard and answer-now trigger', async t => {

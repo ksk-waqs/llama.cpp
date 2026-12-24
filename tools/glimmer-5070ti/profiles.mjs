@@ -186,6 +186,7 @@ export function preset(name, weights, additionalMiB = 0) {
     const draftPath = (p.leanDraft && weights.leanDraft) ? weights.leanDraft : weights.draft;
     const useVision = Boolean(p.vision && weights.mmproj);
     const cacheRam = p.context >= 131072 ? 8192 : 4096;
+    const minStep = p.context >= 131072 ? 16384 : 8192;
     const options = {
         model: iniPath(modelPath), 'load-on-startup': true, 'load-mode': 'none',
         ...(useVision ? { mmproj: iniPath(weights.mmproj), 'mmproj-offload': false } : { 'no-mmproj': true }),
@@ -193,7 +194,8 @@ export function preset(name, weights, additionalMiB = 0) {
         verbosity: 4, 'cors-origins': 'http://127.0.0.1:9931',
         parallel: 1, 'ctx-size': p.context, fit: 'on', 'fit-target': p.margin + additionalMiB, metrics: true, timeout: 7200,
         'flash-attn': 'on', 'cache-type-k': p.kv, 'cache-type-v': p.kv,
-        'cache-prompt': true, 'cache-ram': cacheRam, 'ctx-checkpoints': 6, 'batch-size': 512, 'ubatch-size': p.micro,
+        'cache-prompt': true, 'cache-ram': cacheRam, 'ctx-checkpoints': 6, 'checkpoint-min-step': minStep,
+        'batch-size': 512, 'ubatch-size': p.micro,
         jinja: true, 'reasoning-effort': 'high', temp: '1.0', 'top-k': 64,
         'top-p': 0.95, 'min-p': '0.0', 'spec-type': p.draft ? 'draft-dflash2' : 'none',
     };

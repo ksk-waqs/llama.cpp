@@ -1,0 +1,97 @@
+// Быстрая проверка целостности стека после обновлений Pi, Orca, Windows или исходников Glimmer.
+import { spawnSync } from 'node:child_process';
+import { existsSync, statSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { setup, syncExtension } from './agent-setup.mjs';
+import { accountPath, configure } from './pi.mjs';
+import { gsqTarget, leanDrafter, qwen4Basalt, uncensored, visionProjector } from './weights.mjs';
+
+const toolsDir = dirname(fileURLToPath(import.meta.url));
+const rootDir = resolve(toolsDir, '../../..');
+
+const testFiles = [
+    join(toolsDir, 'agent.test.mjs'),
+    join(toolsDir, 'run.test.mjs'),
+    join(toolsDir, 'agent-setup.test.mjs'),
+    join(toolsDir, 'weights.test.mjs'),
+    join(toolsDir, 'pi.test.mjs'),
+    join(toolsDir, 'pi-test.test.mjs'),
+    join(toolsDir, 'bench.test.mjs'),
+    join(rootDir, 'local/desktop/orca.test.mjs'),
+].filter(existsSync);
+
+let failed = false;
+function report(ok, label, detail = '') {
+    console.log((ok ? 'OK  ' : 'ERR ') + label + (detail ? ' — ' + detail : ''));
+    if (!ok) failed = true;
+}
+
+// 1. Синхронизация конфигов Pi и установленного расширения glimmer-local
+const piRoot = accountPath(process.env.PI_CODING_AGENT_DIR);
+try {
+    await configure(piRoot);
+    const synced = await syncExtension(piRoot);
+    const st = await setup('status', piRoot);
+    const ok = (st.state === 'установлено' && st.matchesSource === true && !st.issues?.length) || st.state === 'отключено';
+    report(ok, 'Pi и glimmer-local', st.state === 'установлено'
+        ? `${synced.state}, файлы совпадают с исходниками (${st.target})`
+        : `${st.state}${st.issues?.length ? ': ' + st.issues.join('; ') : ''}`);
+} catch (e) {
+    report(false, 'Pi и glimmer-local', e.message);
+}
+
+// 2. Бинарники движков и панели
+const binaries = [
+    ['llama-server.exe', join(rootDir, 'llama.cpp/build-glimmer/bin/llama-server.exe'), true],
+    ['Glimmer.exe', join(rootDir, 'local/desktop/Glimmer.exe'), true],
+    ['Memory.exe', join(rootDir, 'local/desktop/Memory.exe'), true],
+    ['CUDA runtime', join(rootDir, 'local/cuda/bin'), true],
+    ['Basalt (Qwen4 Турбо)', join(rootDir, 'local/basalt/bin/basalt.exe'), false],
+];
+for (const [label, path, required] of binaries) {
+    const ok = existsSync(path);
+    if (ok || required) report(ok, label, ok ? 'на месте' : 'не найден: ' + path);
+}
+
+// 3. Размеры основных весов (мгновенная проверка по stat без долгого чтения GGUF)
+const weightsDir = process.env.GLIMMER_WEIGHTS ||
+    join(process.env.LOCALAPPDATA || join(homedir(), '.cache'), 'glimmer-5070ti', 'weights');
+const weightSpecs = [
+    ['Glimmer 128K (GSQ)', gsqTarget, true],
+    ['DFlash-2 Lean', leanDrafter, true],
+    ['Vision mmproj', visionProjector, true],
+    ['Uncensored LoRA', uncensored, true],
+    ['Qwen4 Unbound (Basalt)', qwen4Basalt, false],
+];
+for (const [label, spec, required] of weightSpecs) {
+    const p = join(weightsDir, spec.filename);
+    let size = -1;
+    try { size = statSync(p).size; } catch {}
+    if (size === spec.bytes) {
+        report(true, 'Веса ' + label, `${(size / (1024 ** 3)).toFixed(2)} ГиБ`);
+    } else if (required || size >= 0) {
+        report(false, 'Веса ' + label, size < 0 ? 'не найден ' + p : `размер ${size} вместо ${spec.bytes}`);
+    }
+}
+
+// 4. Полный прогон модульных тестов
+const run = spawnSync(process.execPath, ['--test', ...testFiles], {
+    cwd: rootDir, encoding: 'utf8', windowsHide: true, timeout: 60000,
+});
+const out = (run.stdout || '') + '\n' + (run.stderr || '');
+const passMatch = /(?:ℹ |# )?pass (\d+)/.exec(out);
+const failMatch = /(?:ℹ |# )?fail (\d+)/.exec(out);
+const testsOk = run.status === 0 && Number(failMatch?.[1] ?? 1) === 0;
+report(testsOk, 'Модульные тесты', testsOk
+    ? `пройдено ${passMatch?.[1] ?? '?'} тестов, сбоев 0`
+    : `код ${run.status}, проверьте вывод node --test`);
+if (!testsOk) console.error(out.slice(-2000));
+
+if (failed) {
+    process.exitCode = 1;
+    console.error('\nПроверка стека обнаружила проблемы.');
+} else {
+    console.log('\nСтек Glimmer + Pi исправен и защищён от рассинхронизации.');
+}
