@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { getApiProvider, lazyStream } from '@earendil-works/pi-ai';
+import { discoverChecks } from './checks.mjs';
 import { compactSkills, instruct, local, preferences, preserveQwenPrefix, project, rememberQwenSession } from './context.mjs';
 import { begin, decide, record, repair, restore, reviewing, startCall, type } from './task.mjs';
 import { verified } from './stream.mjs';
@@ -115,8 +116,14 @@ export default function glimmer(pi) {
             entries.push({ type: 'context_edit', targetId: entry.id, replacement: null });
         }
         if (again) {
+            const discovered = !task.target.commands?.length && /нет проверки актуальной версии/i.test(decision?.issue ?? '')
+                ? discoverChecks(directory)
+                : [];
+            const discoveredHint = discovered.length
+                ? ' Штатные проверки проекта: ' + discovered.join(', ') + '.'
+                : '';
             const checkHint = /проверк|запуска на текущих файлах/i.test(decision?.issue ?? '')
-                ? ' Запусти проверку отдельной командой без пайпов (|) и перенаправления вывода (>), чтобы подтвердить код выхода.'
+                ? ' Запусти проверку отдельной командой без пайпов (|) и перенаправления вывода (>), чтобы подтвердить код выхода.' + discoveredHint
                 : '';
             const actionHint = task.target.readonly
                 ? 'Режим только для чтения — файлы проекта не изменяй. Проверь причину и дай точный отчёт.'

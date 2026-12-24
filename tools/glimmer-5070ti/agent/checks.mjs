@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
-import { lstatSync, readFileSync, realpathSync } from 'node:fs';
-import { isAbsolute, relative, resolve, sep } from 'node:path';
+import { existsSync, lstatSync, readFileSync, realpathSync } from 'node:fs';
+import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 
 // Команду исполняет штатный инструмент Pi. Здесь разбираем только свидетельство о проверке.
 // Нельзя засчитывать код последнего звена конвейера или вывод echo вместо результата тестов.
@@ -9,7 +9,7 @@ const word = /^[\p{L}\p{N}_:./@=,+\\ -]+$/u;
 function purpose(values) {
     if (!values.length) return;
     const [executable, ...args] = values;
-    const tool = executable.split(/[\\/]/).at(-1).toLowerCase().replace(/\.(?:exe|cmd)$/, '');
+    const tool = executable.split(/[\\/]/).at(-1).toLowerCase().replace(/\.(?:exe|cmd|bat)$/, '');
     if (tool === 'timeout' && args.length >= 2) {
         let i = 0;
         while (i < args.length && /^-/.test(args[i])) {
@@ -20,6 +20,31 @@ function purpose(values) {
     }
     let [action, sub, option] = args;
     if (tool === 'npx') return purpose(args.slice(action === '--no-install' ? 1 : 0));
+    if (['uv', 'poetry'].includes(tool) && action === 'run' && sub) return purpose(args.slice(1));
+    if (['pwsh', 'powershell'].includes(tool) && args.length) {
+        let i = 0;
+        while (i < args.length) {
+            const flag = args[i].toLowerCase();
+            if (['-noprofile', '-noninteractive', '-nologo', '-sta', '-mta'].includes(flag)) { i++; continue; }
+            if (['-executionpolicy', '-ep', '-windowstyle'].includes(flag)) { i += 2; continue; }
+            if (['-file', '-f'].includes(flag)) { i++; break; }
+            if (['-command', '-c'].includes(flag) && /^invoke-pester(?:\s|$)/i.test(args[i + 1] ?? '')) return 'test';
+            break;
+        }
+        const psFile = /^(?:(?:[\p{L}\p{N}_.:/\\-]+)[\\/])?(test|check|verify)(?:[-._][\w.-]+)*\.ps1$/iu.exec(args[i] ?? '');
+        if (psFile) return psFile[1].toLowerCase() === 'test' ? 'test' : 'check';
+    }
+    if (['gradle', 'gradlew'].includes(tool) && args.length) {
+        const tasks = [];
+        for (let i = 0; i < args.length; i++) {
+            if (['-x', '--exclude-task', '-p', '--project-dir'].includes(args[i])) { i++; continue; }
+            if (args[i].startsWith('-')) continue;
+            tasks.push(args[i].toLowerCase());
+        }
+        if (tasks.some(t => /(?:^|:)test(?:s|classes)?$/.test(t))) return 'test';
+        if (tasks.some(t => /(?:^|:)(?:check|lint|spotlesscheck)$/.test(t))) return 'check';
+        if (tasks.some(t => /(?:^|:)(?:build|assemble|compilejava|compilekotlin)$/.test(t))) return 'build';
+    }
     if (['npm', 'pnpm', 'yarn', 'bun'].includes(tool)) {
         if (action === 'run') action = sub;
         if (action === 'exec' || action === 'x') return purpose(args.slice(1));
@@ -36,9 +61,11 @@ function purpose(values) {
     if (['py', 'python', 'python3'].includes(tool) && action) {
         if (action === '-m') {
             if (['pytest', 'unittest'].includes(sub)) return 'test';
+            if (['mypy', 'pyright'].includes(sub)) return 'check';
+            if (sub === 'ruff' && option === 'check') return 'check';
             if (['py_compile', 'compileall', 'json.tool'].includes(sub) && option) return 'check';
         }
-        const file = /^(?:(?:[\p{L}\p{N}_.:/\\-]+)[\\/])?(test|check|verify)(?:[-._][\w.-]+)*\.py$/iu.exec(action);
+        const file = /^(?:(?:[\p{L}\p{N}_.:/\\-]+)[\\/])?(test|check|verify|bench_gate)(?:[-._][\w.-]+)*\.py$/iu.exec(action);
         if (file) return file[1].toLowerCase() === 'test' ? 'test' : 'check';
     }
     if (tool === 'cargo') {
@@ -48,9 +75,11 @@ function purpose(values) {
     }
     if (tool === 'cmake' && action === '--build' && sub) return 'build';
     if (['dotnet', 'go'].includes(tool) && ['test', 'build'].includes(action)) return action;
+    if (tool === 'go' && action === 'vet') return 'check';
     if (['pytest', 'vitest', 'jest', 'ctest', 'invoke-pester'].includes(tool)) return 'test';
     if (tool === 'playwright' && action === 'test') return 'test';
-    if (['tsc', 'eslint', 'svelte-check', 'oxlint'].includes(tool) ||
+    if (['tsc', 'eslint', 'svelte-check', 'oxlint', 'mypy', 'pyright'].includes(tool) ||
+        (tool === 'golangci-lint' && action === 'run') ||
         (tool === 'biome' && ['check', 'lint', 'ci'].includes(action)) ||
         (tool === 'oxfmt' && args.includes('--check')) ||
         (tool === 'ruff' && action === 'check')) return 'check';
@@ -109,8 +138,48 @@ export function requestedCommands(prompt) {
         explicit.push(...members.map(c => (c.dir ? 'cd ' + c.dir + ' && ' : '') + c.cmd));
         return ' ';
     });
-    const candidates = prose.match(/(?:\bnode (?:--check [\w./\\-]+\.[cm]?[jt]s|--test(?: (?:[\w./\\-]+\.[cm]?[tj]s|"[^"\r\n]+\.[cm]?[tj]s"|'[^'\r\n]+\.[cm]?[tj]s'))*|(?:[\w./\\-]+[\\/])?(?:test|verify|check)(?:[-.][\w.-]+)*\.[cm]?[jt]s)|\b(?:pnpm|npm|yarn|bun) (?:run )?(?:test|typecheck|lint|check|build|verify|validate)(?::[\w-]+)?|\bbiome (?:check|lint|ci)\b|\boxlint\b|\boxfmt --check\b|\bcargo (?:test|check|build|clippy)(?: (?:(?:-p|--package|--test|--bin|--features) [\w-]+|--(?:lib|workspace|all-features|release|tests)))*|\b(?:python3? -m )?pytest\b|\bgo test\b|\bdotnet test\b)/gi) ?? [];
+    const candidates = prose.match(/(?:\bpwsh (?:-NoProfile )?-File [\w./\\-]+\.ps1|\bnode (?:--check [\w./\\-]+\.[cm]?[jt]s|--test(?: (?:[\w./\\-]+\.[cm]?[tj]s|"[^"\r\n]+\.[cm]?[tj]s"|'[^'\r\n]+\.[cm]?[tj]s'))*|(?:[\w./\\-]+[\\/])?(?:test|verify|check)(?:[-.][\w.-]+)*\.[cm]?[jt]s)|\b(?:pnpm|npm|yarn|bun) (?:run )?(?:test|typecheck|lint|check|build|verify|validate)(?::[\w-]+)?|(?:(?:\.[\\/])?gradlew(?:\.bat)?|\bgradle) (?:test|check|build)|\buv run (?:pytest|ruff check)\b|\bbiome (?:check|lint|ci)\b|\boxlint\b|\boxfmt --check\b|\bcargo (?:test|check|build|clippy)(?: (?:(?:-p|--package|--test|--bin|--features) [\w-]+|--(?:lib|workspace|all-features|release|tests)))*|\b(?:python3? -m )?pytest\b|\bgo (?:test|vet)\b|\bdotnet test\b)/gi) ?? [];
     return [...new Set([...explicit, ...candidates.filter(x => commandInfo(x))])].slice(0, 12);
+}
+
+// Авторазведка штатных команд проверки проекта, когда пользователь поставил цель
+// без диктовки конкретной команды запуска.
+export function discoverChecks(cwd) {
+    if (typeof cwd !== 'string' || !cwd) return [];
+    const found = [];
+    const add = cmd => { if (cmd && !found.includes(cmd) && found.length < 4) found.push(cmd); };
+    try {
+        if (existsSync(join(cwd, 'verify.ps1'))) add('pwsh -NoProfile -File verify.ps1');
+        if (existsSync(join(cwd, 'tools', 'tasks', 'check.py'))) add('python tools/tasks/check.py');
+        const pkgPath = join(cwd, 'package.json');
+        if (existsSync(pkgPath)) {
+            const pkg = JSON.parse(readFileSync(pkgPath, 'utf8').replace(/^\uFEFF/, ''));
+            const scripts = pkg?.scripts && typeof pkg.scripts === 'object' ? pkg.scripts : {};
+            const pmField = String(pkg?.packageManager ?? '');
+            const pm = ['pnpm', 'bun', 'yarn', 'npm'].find(n => pmField.startsWith(n + '@')) ??
+                (existsSync(join(cwd, 'pnpm-lock.yaml')) ? 'pnpm' :
+                    (existsSync(join(cwd, 'bun.lock')) || existsSync(join(cwd, 'bun.lockb'))) ? 'bun' :
+                        existsSync(join(cwd, 'yarn.lock')) ? 'yarn' : 'npm');
+            for (const key of ['test', 'check', 'typecheck', 'lint', 'verify', 'build']) {
+                if (typeof scripts[key] === 'string') {
+                    add(key === 'test' ? `${pm} test` : `${pm} run ${key}`);
+                }
+            }
+        }
+        if (existsSync(join(cwd, 'Cargo.toml'))) {
+            add('cargo test');
+            add('cargo check');
+        }
+        if (existsSync(join(cwd, 'gradlew.bat')) || existsSync(join(cwd, 'gradlew'))) {
+            const gw = process.platform === 'win32' && existsSync(join(cwd, 'gradlew.bat')) ? '.\\gradlew.bat' : './gradlew';
+            add(`${gw} check`);
+        }
+        if (existsSync(join(cwd, 'pyproject.toml')) || existsSync(join(cwd, 'pytest.ini'))) {
+            add(existsSync(join(cwd, 'uv.lock')) ? 'uv run pytest' : 'python -m pytest');
+        }
+        if (existsSync(join(cwd, 'go.mod'))) add('go test ./...');
+    } catch {}
+    return found;
 }
 
 // Счётчики Node в форматах TAP и spec. Если несколько пакетов напечатали

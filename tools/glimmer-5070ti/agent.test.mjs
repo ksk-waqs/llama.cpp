@@ -3,7 +3,7 @@ import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { checkResult, codeFile, commandInfo, fingerprint, harmless, requestedCommands } from './agent/checks.mjs';
+import { checkResult, codeFile, commandInfo, discoverChecks, fingerprint, harmless, requestedCommands } from './agent/checks.mjs';
 import { compactSkills, instruct, local, preferences, preserveQwenPrefix, project, rememberQwenSession } from './agent/context.mjs';
 import { begin, decide, record, repair, restore, reviewing, startCall, type } from './agent/task.mjs';
 import { verified } from './agent/stream.mjs';
@@ -795,4 +795,76 @@ test('Защита от смены формата Pi в compactSkills, деду�
     assert.equal(projected[1].content[0].type, 'text');
     assert.match(projected[1].content[0].text, /повтор снимка/);
     assert.equal(projected[2].content[0].text, 'dispatchId=ctx_1 state=ready');
+});
+
+test('Постановка от цели (без диктовки шагов), запрет остановки на списке подтверждения и авторазведка проверок', t => {
+    const root = directory(t);
+    for (const goal of [
+        'Устрани первопричины всех наших флапающих тестов по данным CI. Будь исчерпывающим, делай еженедельно.',
+        'Оптимизируй 90-й перцентиль загрузки страницы до <500 мс, крути цикл пока не попадёшь.',
+        'Сделай так, чтобы при клике на синюю кнопку экран открывался за <300ms.',
+        'fix the root causes for all our flakies. use the data from ci to find flakes. be exhaustive.',
+        'optimize 90th percentile ci time to be <5 mins, and keep tuning it weekly',
+        'make it so when I click the blue button the page loads in <500ms.',
+    ]) {
+        const task = begin(user(goal));
+        assert.equal(task.target.change, true, goal);
+        assert.equal(reviewing(task), true, goal);
+    }
+
+    // Разговорные сводки и обзоры в чате не требуют правок файлов.
+    for (const chatOnly of [
+        'Сделай краткий пересказ архитектуры.',
+        'Сделай обзор основных модулей.',
+        'Make a summary of this module.',
+    ]) {
+        const task = begin(user(chatOnly));
+        assert.equal(task.target.change, false, chatOnly);
+    }
+
+    // Попытка сдать промежуточный список «подтверди, какие чинить» отклоняется на доработку,
+    // тогда как реальный внешний блокер по-прежнему передаётся пользователю.
+    const flakyTask = begin(user('Устрани первопричины всех нестабильных тестов по данным CI.'));
+    assert.equal(
+        outcome(flakyTask, root, 'Нашёл 4 нестабильных теста. Уточни, какие из них исправить, и подтвердите список.'),
+        'retry',
+    );
+    assert.equal(
+        outcome(flakyTask, root, 'Here is the list of 3 flakes. Confirm which tests to fix.'),
+        'retry',
+    );
+    assert.equal(
+        outcome(flakyTask, root, 'Не могу получить логи CI: нужен доступ к приватному серверу сборки.'),
+        'reported',
+    );
+
+    // Распознавание команд проверок во всех стеках проектов Сергея (PowerShell, Gradle, uv, bench_gate).
+    for (const cmd of [
+        'pwsh -NoProfile -File verify.ps1',
+        'pwsh -File E:/DEV/skills/verify.ps1',
+        './gradlew check',
+        '.\\gradlew.bat test',
+        'uv run pytest',
+        'uv run ruff check .',
+        'python E:/DEV/skills/skills/goal-loop/scripts/bench_gate.py',
+        'mypy src',
+        'golangci-lint run',
+    ]) {
+        assert.ok(commandInfo(cmd), cmd);
+    }
+    assert.equal(commandInfo('.\\gradlew.bat test').tests, true);
+    assert.equal(commandInfo('uv run pytest').tests, true);
+    assert.equal(commandInfo('pwsh -NoProfile -File verify.ps1').tests, false);
+
+    // Авторазведка проверок репозитория без упоминания команд в запросе.
+    writeFileSync(join(root, 'package.json'), JSON.stringify({
+        packageManager: 'pnpm@10.0.0',
+        scripts: { check: 'svelte-check', test: 'vitest run', build: 'vite build' },
+    }));
+    assert.deepEqual(discoverChecks(root), ['pnpm test', 'pnpm run check', 'pnpm run build']);
+
+    write(flakyTask, root, 'src.ts', 'export const ok = 1;\n');
+    assert.equal(outcome(flakyTask, root, 'Устранил гонку таймеров.'), 'retry');
+    check(flakyTask, root, 'pnpm test', 0, '3 passed');
+    assert.equal(outcome(flakyTask, root, 'Устранил гонку таймеров и проверил тестами.'), 'pass');
 });

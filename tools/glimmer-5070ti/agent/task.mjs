@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { normalize, relative, resolve } from 'node:path';
 import { checkResult, codeFile, commandInfo, commandList, diff, editor, fingerprint, harmless, inspection, isInside, requestedCommands, revision, script } from './checks.mjs';
 
-const editRequest = /(?:^|[^\p{L}])(?:исправь|почини|поправь|реализуй|перепиши|внеси (?:правки|изменения)|добавь (?:в|тесты?|поддержку|кнопку|функцию)|измени (?:в|файл|код)|отредактируй|отрефактори|fix|implement|refactor|patch)(?![\p{L}\d])/iu;
+const editRequest = /(?:^|[^\p{L}])(?:исправь|почини|поправь|устрани|вылечи|реализуй|сделай(?!\s+(?:кратк|пересказ|резюме|обзор|разбор|вывод))|создай|собери(?!\s+(?:сводк|пересказ|отч[её]т в чате))|спроектируй|внедри|настрой|подключи|автоматизируй|оптимизируй|ускорь|сократи|уменьши|доведи|убери|удали|избавься|приведи в порядок|замени|обнови|перепиши|внеси (?:правки|изменения)|добавь (?:в|тесты?|поддержку|кнопку|функцию)|измени (?:в|файл|код)|отредактируй|отрефактори|обеспечь|fix|resolve|eliminate|implement|build|create|design|make(?!\s+(?:a summary|an overview))|configure|automate|optimize|speed up|reduce|remove|clean up|replace|update|upgrade|refactor|patch)(?![\p{L}\d])/iu;
 const checkRequest = /(?:запусти|прогони|выполни (?:тест|команд|провер|сборк|прогон)|протестируй|проверь (?:тест|сборк)|run (?:the )?(?:tests?|checks?|npm|node|cargo|pytest))/iu;
 const noEdit = /(?:только (?:для )?чтени[ея]|только анализ|без (?:изменений|правок)(?:[.,!\s]*$|[.,!]| в (?:файлах|коде|проекте))|(?:ничего|файлы|код) не (?:меняй|исправляй|редактируй|трогай)|не (?:меняй|редактируй|трогай) (?:файлы|код)(?: проекта)?(?=$|[.,;!?\n])|read[- ]only|do not (?:change|edit|modify) (?:files|code|anything))/iu;
 const noRun = /(?:(?:не (?:запускай|выполняй|прогоняй)|без запуска|do not run)(?=$|[,.!;\n]| (?:провер|тест|команд|сборк|ничего|tests?|checks?|npm|pnpm|node|cargo|pytest|python))|(?:запускать|гонять) не (?:надо|нужно)|без (?:проверок|тестов)|skip tests)/iu;
@@ -44,11 +44,11 @@ function plan(raw) {
     const prompt = body.split(/[,;!\n]|\s+(?:и|но|а|затем)\s+(?=запусти|выполни|прогони|run )/iu)
         .map(part => part.replace(/(?:не (?:запускай|выполняй|прогоняй)|do not run).*/iu, ''))
         .join('\n');
-    const change = !ordinary && !readonly && editRequest.test(prompt);
     const commands = requestedCommands(prompt);
+    const intent = commands.reduce((text, cmd) => text.replaceAll(cmd, ' '), prompt);
+    const change = !ordinary && !readonly && editRequest.test(intent);
     const explicitRun = checkRequest.test(prompt) || (commands.length > 0 && /выполни/iu.test(prompt));
     const skip = noRun.test(raw) && !explicitRun;
-    const intent = commands.reduce((text, cmd) => text.replaceAll(cmd, ' '), prompt);
     const run = !ordinary && !skip && (explicitRun || (change && commands.length > 0));
     return {
         readonly, change, skip, run,
@@ -304,6 +304,14 @@ export function decide(task, cwd, answer) {
             return { outcome: task.attempts < 2 ? 'retry' : 'blocked', issue: 'сверь отчёт с выводом, пройдено тестов — ' + total };
         }
         return { outcome: 'pass' };
+    }
+    const listBailout = task.target.change && !task.changed && !stop &&
+        /(?:подтверди(?:те)?[, ]+(?:какие|список|что|и я)|какие из них (?:исправ|чин|прав|трога)|жд[уём] подтверждени|приступ(?:ить|лю) к (?:исправлени|правк|реализаци) после|(?:вот|собрал|наш[её]л) список[^.!?\n]{0,80}(?:подтверд|выбер|укажи)|which (?:ones?|tests?|issues?) (?:should I|to) fix|confirm (?:the list|which)|shall I proceed with fixing)/iu.test(answer);
+    if (listBailout) {
+        return {
+            outcome: task.attempts < 2 ? 'retry' : 'blocked',
+            issue: 'не останавливайся на промежуточном списке для подтверждения — устрани первопричины и проверь результат',
+        };
     }
     const asks = /(?:можно ли|разреши|уточни|нужно (?:получить|разрешение)|нужен (?:доступ|файл)|пришли|предоставь|требуется (?:разрешение|подтверждение)|need (?:approval|permission))/iu.test(answer);
     const negative = /(?:не (?:знаю|удалось|могу|вышло|пройд[ёе]н|выполнен|готов|заверш|прош|провер|исправ|запущ)|невозможн|отсутствует|заблокирован|завершил[а-я]* с ошибк|не хватает|не найден|неуспешн|провален|failed|blocked|unable to|cannot)/iu.test(answer);
