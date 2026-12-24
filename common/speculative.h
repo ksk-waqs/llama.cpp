@@ -53,6 +53,39 @@ common_speculative * common_speculative_init(common_params_speculative & params,
 
 void common_speculative_free(common_speculative * spec);
 
+// Узел спекулятивного дерева в топологическом BFS-порядке (0 — опорный токен на pos0, depth не убывает).
+struct common_speculative_tree_node {
+    llama_token id     = 0;
+    int32_t     parent = -1;
+    int32_t     depth  = 0;
+    int32_t     drawn  = -1; // индекс дочернего узла, разыгранного по распределению odds (-1, если нет)
+    uint32_t    mask   = 0;  // битовая маска предков в текущем ubatch (включая сам узел)
+    std::vector<llama_token_data> odds;
+};
+
+struct common_speculative_tree {
+    std::vector<common_speculative_tree_node> nodes;
+    int32_t n_horizon = 0; // максимальная глубина предложения раунда (<= 15) для метрик
+
+    void clear() {
+        nodes.clear();
+        n_horizon = 0;
+    }
+
+    bool empty() const {
+        return nodes.size() <= 1;
+    }
+
+    int32_t find_child(int32_t from, llama_token id) const {
+        for (int32_t i = from + 1; i < (int32_t) nodes.size(); ++i) {
+            if (nodes[i].parent == from && nodes[i].id == id) {
+                return i;
+            }
+        }
+        return -1;
+    }
+};
+
 struct common_speculative_draft_params {
     // this flag is used to chain the drafts through all the available implementations
     // after the first successful draft from an implementation, we set it
@@ -76,6 +109,9 @@ struct common_speculative_draft_params {
     // candidate distribution per drafted token; set it to make draft-simple, draft-mtp and draft-dflash2 sample
     std::vector<std::vector<llama_token_data>> * result_q = nullptr;
 
+    // опциональное многоветвевое дерево кандидатов (до 32 узлов в одной последовательности)
+    common_speculative_tree * tree = nullptr;
+
     // the target's temp and seed, read only when the drafter samples probabilistically
     float    temp = 1.0f;
     uint32_t seed = LLAMA_DEFAULT_SEED;
@@ -94,6 +130,9 @@ void common_speculative_draft(common_speculative * spec);
 
 // informs the speculative context that n_accepted tokens were accepted by the target model
 void common_speculative_accept(common_speculative * spec, llama_seq_id, uint16_t n_accepted);
+
+// обновляет оценку энтропии основной модели для адаптивной ширины дерева DFlash-2
+void common_speculative_update_entropy(common_speculative * spec, llama_seq_id seq_id, float entropy);
 
 // (optional) get/set internal state
 bool common_speculative_get_state(common_speculative * spec, llama_seq_id seq_id, std::vector<uint8_t> & data);

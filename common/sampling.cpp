@@ -1,4 +1,5 @@
 #include "sampling.h"
+#include "speculative.h"
 
 #include "common.h"
 #include "fit.h"
@@ -152,6 +153,12 @@ struct common_sampler {
             cur.resize(sampled_logits_count);
             for (uint32_t i = 0; i < sampled_logits_count; i++) {
                 cur[i] = llama_token_data{sampled_ids[i], sampled_logits[i], 0.0f};
+            }
+            // Восстанавливаем порядок возрастания ID для детерминированного разрешения равенства логитов.
+            if (sampled_logits_count > 1 && sampled_logits_count <= 256) {
+                std::sort(cur.begin(), cur.end(), [](const llama_token_data & a, const llama_token_data & b) {
+                    return a.id < b.id;
+                });
             }
         } else {
             const auto * logits = llama_get_logits_ith(ctx, idx);
@@ -611,6 +618,94 @@ struct llama_sampler * common_sampler_get(const struct common_sampler * gsmpl) {
     return gsmpl->chain;
 }
 
+int32_t common_sampler_get_gpu_top_k(const struct common_sampler * gsmpl, const struct llama_model * model) {
+    if (!gsmpl || !model || gsmpl->grmr != nullptr || gsmpl->rbudget != nullptr) {
+        return 0;
+    }
+
+    const auto & p = gsmpl->params;
+    if (p.n_probs > 0 || !p.logit_bias.empty() || p.mirostat != 0) {
+        return 0;
+    }
+
+    const llama_vocab * vocab = llama_model_get_vocab(model);
+    int32_t n_suppress = 0;
+    llama_vocab_get_suppress_tokens(vocab, &n_suppress);
+    if (n_suppress > 0) {
+        return 0;
+    }
+
+    const bool is_greedy = p.temp <= 0.0f && p.dynatemp_range <= 0.0f;
+    int32_t required_k = 0;
+
+    for (const auto cnstr : p.samplers) {
+        switch (cnstr) {
+            case COMMON_SAMPLER_TYPE_PENALTIES:
+                if (p.penalty_last_n != 0 &&
+                        (p.penalty_repeat != 1.0f || p.penalty_freq != 0.0f || p.penalty_present != 0.0f)) {
+                    return 0;
+                }
+                break;
+            case COMMON_SAMPLER_TYPE_DRY:
+                if (p.dry_multiplier > 0.0f && p.dry_penalty_last_n != 0) {
+                    return 0;
+                }
+                break;
+            case COMMON_SAMPLER_TYPE_TOP_N_SIGMA:
+                if (p.top_n_sigma > 0.0f) {
+                    return 0;
+                }
+                break;
+            case COMMON_SAMPLER_TYPE_TYPICAL_P:
+                if (p.typ_p < 1.0f && required_k == 0) {
+                    return 0;
+                }
+                break;
+            case COMMON_SAMPLER_TYPE_XTC:
+                if (p.xtc_probability > 0.0f && p.xtc_threshold <= 0.5f && required_k == 0) {
+                    return 0;
+                }
+                break;
+            case COMMON_SAMPLER_TYPE_TOP_P:
+                if (p.top_p < 1.0f && required_k == 0 && !is_greedy) {
+                    return 0;
+                }
+                break;
+            case COMMON_SAMPLER_TYPE_MIN_P:
+                if (p.min_p > 0.0f && required_k == 0 && !is_greedy) {
+                    return 0;
+                }
+                break;
+            case COMMON_SAMPLER_TYPE_TEMPERATURE:
+                if (is_greedy && required_k == 0) {
+                    required_k = 1;
+                }
+                break;
+            case COMMON_SAMPLER_TYPE_TOP_K:
+                if (p.top_k > 0 && p.top_k <= 256 && required_k == 0) {
+                    required_k = std::max<int32_t>(p.top_k, p.min_keep);
+                }
+                break;
+            case COMMON_SAMPLER_TYPE_INFILL:
+            case COMMON_SAMPLER_TYPE_ADAPTIVE_P:
+                return 0;
+            default:
+                return 0;
+        }
+    }
+
+    if (is_greedy && required_k == 0) {
+        required_k = 1;
+    }
+
+    if (required_k <= 0 || required_k > 256) {
+        return 0;
+    }
+
+    // Две фиксированные ширины (64 и 256) сохраняют топологию CUDA Graph между greedy и стандартными top_k <= 64.
+    return required_k <= 64 ? 64 : 256;
+}
+
 llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_context * ctx, int idx, bool grammar_first) {
     llama_synchronize(ctx);
 
@@ -847,6 +942,124 @@ std::vector<llama_token> common_sampler_sample_and_accept_n_rejection(struct com
         common_sampler_accept(gsmpl, id, true);
 
         result.push_back(id);
+    }
+
+    return result;
+}
+
+std::vector<llama_token> common_sampler_sample_and_accept_tree(
+        struct common_sampler         * gsmpl,
+        struct llama_context          * ctx,
+        const std::vector<int>        & idxs,
+        const common_speculative_tree & tree,
+        std::vector<int32_t>          & accepted_nodes,
+        float                         * entropy_ema,
+        bool                            grammar_first) {
+    GGML_ASSERT(!tree.nodes.empty() && idxs.size() == tree.nodes.size());
+
+    const llama_vocab * vocab = llama_model_get_vocab(llama_get_model(ctx));
+    std::vector<llama_token> result;
+    result.reserve(16);
+    accepted_nodes.clear();
+    accepted_nodes.reserve(16);
+
+    const bool is_greedy = gsmpl->params.temp <= 0.0f && gsmpl->params.dynatemp_range <= 0.0f;
+    std::uniform_real_distribution<float> uni(0.0f, 1.0f);
+    std::vector<llama_token_data> residual;
+    std::vector<llama_token_data> cand;
+
+    int32_t at = 0;
+    while (at >= 0) {
+        accepted_nodes.push_back(at);
+
+        const llama_token id_tgt = common_sampler_sample(gsmpl, ctx, idxs[at], grammar_first);
+        llama_token chosen = id_tgt;
+
+        if (!is_greedy) {
+            const auto * cur_p = common_sampler_get_candidates(gsmpl, true);
+            const auto & node  = tree.nodes[at];
+
+            const bool masked = !grammar_first && grammar_should_apply(gsmpl);
+            if (masked) {
+                cand.assign(cur_p->data, cur_p->data + cur_p->size);
+                llama_token_data_array arr = { cand.data(), cand.size(), -1, false };
+                llama_sampler_apply(gsmpl->grmr, &arr);
+            }
+
+            auto p_raw = [&](size_t k) {
+                return masked && cand[k].logit == -INFINITY ? 0.0f : cur_p->data[k].p;
+            };
+
+            float p_sum = 0.0f;
+            if (masked) {
+                for (size_t k = 0; k < cur_p->size; ++k) {
+                    p_sum += p_raw(k);
+                }
+            }
+            const float p_norm = masked && p_sum > 0.0f ? 1.0f / p_sum : 1.0f;
+            auto p_of = [&](size_t k) {
+                return p_raw(k) * p_norm;
+            };
+
+            if (entropy_ema) {
+                float spread = 0.0f;
+                for (size_t k = 0; k < cur_p->size; ++k) {
+                    const float pk = p_of(k);
+                    if (pk > 0.0f) {
+                        spread -= pk * std::log(pk);
+                    }
+                }
+                *entropy_ema += (spread - *entropy_ema) * 0.125f;
+            }
+
+            if (node.drawn >= 0 && !node.odds.empty()) {
+                const llama_token drawn_id = tree.nodes[node.drawn].id;
+                const float       q_x      = prob_of(node.odds.data(), node.odds.size(), drawn_id);
+                float             p_x      = 0.0f;
+                for (size_t k = 0; k < cur_p->size; ++k) {
+                    if (cur_p->data[k].id == drawn_id) {
+                        p_x = p_of(k);
+                        break;
+                    }
+                }
+
+                if (q_x > 0.0f && (p_x >= q_x || uni(gsmpl->rng) < p_x / q_x)) {
+                    chosen = drawn_id;
+                } else {
+                    residual.clear();
+                    float sum = 0.0f;
+                    for (size_t k = 0; k < cur_p->size; ++k) {
+                        const float r = p_of(k) - prob_of(node.odds.data(), node.odds.size(), cur_p->data[k].id);
+                        if (r > 0.0f) {
+                            residual.push_back({ cur_p->data[k].id, 0.0f, r });
+                            sum += r;
+                        }
+                    }
+                    if (sum > 0.0f) {
+                        float u = uni(gsmpl->rng) * sum;
+                        chosen = residual.back().id;
+                        for (const auto & e : residual) {
+                            u -= e.p;
+                            if (u <= 0.0f) {
+                                chosen = e.id;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        } else if (entropy_ema) {
+            *entropy_ema += (0.0f - *entropy_ema) * 0.125f;
+        }
+
+        common_sampler_accept(gsmpl, chosen, true);
+        result.push_back(chosen);
+
+        if (llama_vocab_is_eog(vocab, chosen)) {
+            break;
+        }
+
+        at = tree.find_child(at, chosen);
     }
 
     return result;

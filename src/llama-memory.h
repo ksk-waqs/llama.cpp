@@ -148,6 +148,21 @@ struct llama_memory_i {
     virtual llama_pos seq_pos_min(llama_seq_id seq_id) const = 0;
     virtual llama_pos seq_pos_max(llama_seq_id seq_id) const = 0;
 
+    // Однопроходная проверка спекулятивного дерева в одной последовательности (до 32 узлов) без выделения лишних потоков KV.
+    virtual void set_tree_mask(const uint32_t * masks, uint32_t n_nodes) {
+        GGML_UNUSED(masks);
+        GGML_UNUSED(n_nodes);
+    }
+
+    virtual void clear_tree_mask() {}
+
+    virtual bool keep_tree_nodes(llama_seq_id seq_id, uint32_t keep_mask, uint32_t n_nodes) {
+        GGML_UNUSED(seq_id);
+        GGML_UNUSED(keep_mask);
+        GGML_UNUSED(n_nodes);
+        return false;
+    }
+
     virtual std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const = 0;
 
     //

@@ -76,6 +76,10 @@ public:
     llama_pos seq_pos_min(llama_seq_id seq_id) const override;
     llama_pos seq_pos_max(llama_seq_id seq_id) const override;
 
+    void set_tree_mask  (const uint32_t * masks, uint32_t n_nodes) override;
+    void clear_tree_mask() override;
+    bool keep_tree_nodes(llama_seq_id seq_id, uint32_t keep_mask, uint32_t n_nodes) override;
+
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const override;
 
     // state write/load

@@ -1635,6 +1635,8 @@ void llm_graph_result::reset() {
     t_embd_pooled = nullptr;
     t_embd_span   = nullptr;
     t_h_nextn     = nullptr;
+    t_shortlist_ids  = nullptr;
+    t_shortlist_vals = nullptr;
 
     t_layer_inp.resize(LLAMA_MAX_LAYERS + 1);
     std::fill(t_layer_inp.begin(), t_layer_inp.end(), nullptr);
@@ -1677,8 +1679,14 @@ void llm_graph_result::set_inputs(const llama_ubatch * ubatch) {
 }
 
 void llm_graph_result::set_outputs(const llm_graph_params & params) {
-    if (t_logits != nullptr) {
+    if (t_logits != nullptr && t_shortlist_vals == nullptr) {
         ggml_set_output(t_logits);
+    }
+    if (t_shortlist_ids != nullptr) {
+        ggml_set_output(t_shortlist_ids);
+    }
+    if (t_shortlist_vals != nullptr) {
+        ggml_set_output(t_shortlist_vals);
     }
     if (t_embd != nullptr) {
         ggml_set_output(t_embd);
@@ -4821,7 +4829,28 @@ void llm_graph_context::build_h_nextn_dev() const {
 }
 
 void llm_graph_context::build_sampling() const {
-    if (samplers.empty() || !res->t_logits) {
+    if (!res->t_logits) {
+        return;
+    }
+
+    if (samplers.empty()) {
+        // Пакетное усечение всех выходных строк до top-k на GPU без копирования полного словаря по PCIe.
+        if (cparams.logits_top_k > 0 && n_outputs > 0) {
+            const int64_t n_vocab_cur = res->t_logits->ne[0];
+            const int64_t n_rows_cur  = ggml_nrows(res->t_logits);
+            const int32_t k           = (int32_t) std::min<int64_t>(cparams.logits_top_k, n_vocab_cur);
+            if (k > 0 && k < n_vocab_cur && n_rows_cur > 0) {
+                ggml_tensor * top_ids   = ggml_top_k(ctx0, res->t_logits, k);
+                ggml_tensor * logits_3d = ggml_reshape_3d(ctx0, res->t_logits, 1, n_vocab_cur, n_rows_cur);
+                ggml_tensor * top_vals  = ggml_reshape_2d(ctx0, ggml_get_rows(ctx0, logits_3d, top_ids), k, n_rows_cur);
+                ggml_set_name(top_ids,  "shortlist_ids");
+                ggml_set_name(top_vals, "shortlist_vals");
+                res->t_shortlist_ids  = top_ids;
+                res->t_shortlist_vals = top_vals;
+                ggml_build_forward_expand(gf, top_ids);
+                ggml_build_forward_expand(gf, top_vals);
+            }
+        }
         return;
     }
 

@@ -1,4 +1,5 @@
 #include "speculative.h"
+#include "speculative-tree.h"
 
 #include "common.h"
 #include "ggml.h"
@@ -212,6 +213,8 @@ struct common_speculative_impl {
     virtual void draft(common_speculative_draft_params_vec & dparams) = 0;
 
     virtual void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) = 0;
+
+    virtual void update_entropy(llama_seq_id /*seq_id*/, float /*entropy*/) {}
 
     // (optional) serialize/restore per-seq internal state (e.g. eagle3's deferred boundary).
     virtual bool get_state(llama_seq_id /*seq_id*/, std::vector<uint8_t> & /*data*/) const { return false; }
@@ -1288,10 +1291,11 @@ public:
                     // the features are the target batch rows in the target's device buffer
                     batch_inject.clear();
                     for (int32_t i = 0; i < n_chunk; ++i) {
-                        const int32_t   row        = i_batch_beg[seq_id] + offset + i;
-                        const llama_pos p          = batch_in.tokens[row].pos[0];
+                        const int32_t   idx_in     = i_batch_beg[seq_id] + offset + i;
+                        const int32_t   src_row    = batch_in.tokens[idx_in].embd_row >= 0 ? batch_in.tokens[idx_in].embd_row : idx_in;
+                        const llama_pos p          = batch_in.tokens[idx_in].pos[0];
                         const llama_pos pos_arr[4] = { p, p, p, 0 };
-                        batch_inject.add_embd_row(row, pos_arr, seq_id, false);
+                        batch_inject.add_embd_row(src_row, pos_arr, seq_id, false);
                     }
 
                     const int32_t rc = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch_inject.get());
@@ -1313,8 +1317,10 @@ public:
                         GGML_ABORT("DFlash: target layer %d input not extracted.", target_layer_ids[k]);
                     }
                     for (int32_t i = 0; i < n_chunk; ++i) {
+                        const int32_t idx_in  = i_batch_beg[seq_id] + offset + i;
+                        const int32_t src_row = batch_in.tokens[idx_in].embd_row >= 0 ? batch_in.tokens[idx_in].embd_row : idx_in;
                         float       * dst = features_buf.data() + (size_t) i * n_embd_enc + k * (size_t) n_embd_tgt;
-                        const float * src = layer + (size_t) (i_batch_beg[seq_id] + offset + i) * n_embd_tgt;
+                        const float * src = layer + (size_t) src_row * n_embd_tgt;
                         std::memcpy(dst, src, (size_t) n_embd_tgt * sizeof(float));
                     }
                 }
@@ -1715,12 +1721,29 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
     std::vector<std::mt19937> dflash2_rng;
     std::vector<int64_t>      dflash2_seed;
 
+    // Многоветвевой планировщик дерева и инкрементальный суффиксный индекс контекста (DraftEcho).
+    std::vector<common_dflash2_tree_planner> planners;
+    std::vector<int32_t>                     echo_cooldown;
+    std::vector<int32_t>                     last_echo_burst;
+    std::array<llama_token, 15 * 16>         tree_ids    = {};
+    std::array<float, 15 * 256>              tree_scores = {};
+
+    bool                 tree_enabled       = true;
+    int32_t              tree_max_nodes     = 16;
+    int32_t              tree_greedy_nodes  = 0;
+    std::array<float, 3> tree_floors        = { 0.00f, 0.04f, 0.30f };
+    bool                 echo_enabled       = true;
+    int32_t              echo_min_match     = 12;
+
     common_speculative_impl_draft_dflash2(const common_params_speculative & params, uint32_t n_seq)
         : common_speculative_impl_draft_dflash(params, n_seq, COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2)
     {
         selector_top_k = llama_model_dflash_selector_top_k(llama_get_model(this->params.ctx_dft));
         dflash2_rng.resize(n_seq);
         dflash2_seed.assign(n_seq, -1);
+        planners.resize(n_seq);
+        echo_cooldown.assign(n_seq, 0);
+        last_echo_burst.assign(n_seq, 0);
         if (const char * env = getenv("LLAMA_DFLASH2_BELLMAN_GAMMA")) {
             bellman_gamma = (float) atof(env);
         }
@@ -1729,6 +1752,27 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
         }
         if (const char * env = getenv("LLAMA_DFLASH2_PROB_TOP_P")) {
             prob_top_p = (float) atof(env);
+        }
+        if (const char * env = getenv("LLAMA_DFLASH2_TREE")) {
+            tree_enabled = atoi(env) != 0;
+        }
+        if (const char * env = getenv("LLAMA_DFLASH2_TREE_MAX")) {
+            tree_max_nodes = std::max<int32_t>(0, std::min<int32_t>(32, atoi(env)));
+        }
+        if (const char * env = getenv("LLAMA_DFLASH2_TREE_GREEDY_MAX")) {
+            tree_greedy_nodes = std::max<int32_t>(0, std::min<int32_t>(32, atoi(env)));
+        }
+        if (const char * env = getenv("LLAMA_DFLASH2_TREE_FLOORS")) {
+            float f0 = tree_floors[0], f1 = tree_floors[1], f2 = tree_floors[2];
+            if (std::sscanf(env, "%f,%f,%f", &f0, &f1, &f2) == 3) {
+                tree_floors = { f0, f1, f2 };
+            }
+        }
+        if (const char * env = getenv("LLAMA_DFLASH2_ECHO")) {
+            echo_enabled = atoi(env) != 0;
+        }
+        if (const char * env = getenv("LLAMA_DFLASH2_ECHO_MIN")) {
+            echo_min_match = std::max<int32_t>(4, atoi(env));
         }
 
         // DFlash2 reads its selector lattice from h_nextn and never consumes raw logits
@@ -1743,10 +1787,31 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
     void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
         if (seq_id >= 0 && seq_id < (llama_seq_id) n_seq) {
             // reseed per request rather than per round, or two identical requests differ
-            dflash2_seed[seq_id] = -1;
+            dflash2_seed[seq_id]    = -1;
+            echo_cooldown[seq_id]   = 0;
+            last_echo_burst[seq_id] = 0;
+            planners[seq_id].doubt  = 0.3f;
         }
 
         common_speculative_impl_draft_dflash::begin(seq_id, prompt);
+    }
+
+    void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) override {
+        if (!is_other && seq_id >= 0 && seq_id < (llama_seq_id) n_seq) {
+            if (last_echo_burst[seq_id] > 0) {
+                // При расхождении скопированного кода сразу переключаемся на DFlash-2 на следующие два раунда.
+                if ((int32_t) n_accepted * 2 < last_echo_burst[seq_id]) {
+                    echo_cooldown[seq_id] = 2;
+                }
+                last_echo_burst[seq_id] = 0;
+            }
+        }
+    }
+
+    void update_entropy(llama_seq_id seq_id, float entropy) override {
+        if (seq_id >= 0 && seq_id < (llama_seq_id) n_seq) {
+            planners[seq_id].doubt = entropy;
+        }
     }
 
     void draft(common_speculative_draft_params_vec & dparams) override {
@@ -1765,7 +1830,51 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                 continue;
             }
 
+            if (dp.tree) {
+                dp.tree->clear();
+            }
+
+            if (dflash2_seed[seq_id] != dp.seed) {
+                dflash2_seed[seq_id] = dp.seed;
+                dflash2_rng[seq_id].seed(dp.seed == LLAMA_DEFAULT_SEED ? std::random_device{}() : dp.seed ^ 0x85ebca6bu);
+            }
+
+            if (dp.prompt) {
+                planners[seq_id].echo.follow(*dp.prompt, dp.id_last);
+            }
+
+            const int32_t eff_n_max = dp.n_max > 0 ? std::min<int32_t>(params.n_max, dp.n_max) : params.n_max;
+            if (eff_n_max <= 0) {
+                continue;
+            }
+
+            // Прямое копирование суффикса из контекста без запуска GPU-драфтера при точном совпадении >= echo_min_match токенов.
+            last_echo_burst[seq_id] = 0;
+            if (echo_enabled && dp.prompt && echo_cooldown[seq_id] == 0 && eff_n_max >= 4) {
+                int32_t matched_len = 0;
+                planners[seq_id].echo.propose_burst(eff_n_max, matched_len, *dp.result);
+                if (matched_len >= echo_min_match && (int32_t) dp.result->size() >= std::max<int32_t>(4, params.n_min)) {
+                    const bool sample = params.probabilistic && dp.result_q;
+                    if (sample) {
+                        dp.result_q->clear();
+                        dp.result_q->reserve(dp.result->size());
+                        for (const llama_token tok : *dp.result) {
+                            dp.result_q->push_back({ { tok, 0.0f, 1.0f } });
+                        }
+                    }
+                    last_echo_burst[seq_id] = (int32_t) dp.result->size();
+                    continue;
+                }
+                dp.result->clear();
+            }
+            if (echo_cooldown[seq_id] > 0) {
+                --echo_cooldown[seq_id];
+            }
+
             const int32_t n = (int32_t) dp.pos0;
+            if ((uint64_t) dp.pos0 + n_block_tokens > llama_n_ctx_seq(ctx_dft)) {
+                continue;
+            }
 
             i_block_beg[seq_id] = batch.size();
             for (int32_t i = 0; i < n_block_tokens; ++i) {
@@ -1802,11 +1911,48 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
 
             // greedy keeps temperature 1, sampling uses the target's
             const float temp = sample ? dp.temp : 1.0f;
+            const int32_t eff_n_max = dp.n_max > 0 ? std::min<int32_t>(params.n_max, dp.n_max) : params.n_max;
 
-            if (sample && dflash2_seed[seq_id] != dp.seed) {
-                dflash2_seed[seq_id] = dp.seed;
-                // the default seed means random; mixed so it differs from the target's, as in spec_retune
-                dflash2_rng[seq_id].seed(dp.seed == LLAMA_DEFAULT_SEED ? std::random_device{}() : dp.seed ^ 0x85ebca6bu);
+            // Многоветвевое спекулятивное дерево (DraftPlanner + DraftEcho) для одной последовательности.
+            const int32_t target_tree_cap = (sample && dp.temp > 0.0f) ? tree_max_nodes : tree_greedy_nodes;
+            const int32_t avail_cells = params.ctx_tgt
+                ? (int32_t) std::min<int64_t>(target_tree_cap, (int64_t) llama_n_ctx_seq(params.ctx_tgt) - dp.pos0 - 1)
+                : 0;
+            if (tree_enabled && dp.tree && n_seq == 1 && selector_top_k == 16 && n_block_tokens == 16 &&
+                    eff_n_max >= 2 && avail_cells >= 8) {
+                for (int32_t d = 0; d < 15; ++d) {
+                    const float * row = lattice + (size_t) (beg + 1 + d) * n_embd_dec;
+                    for (int32_t k = 0; k < 16; ++k) {
+                        tree_ids[d * 16 + k] = (llama_token) row[k];
+                    }
+                    std::memcpy(tree_scores.data() + (size_t) d * 256, row + 16, 256 * sizeof(float));
+                }
+
+                const double planner_temp = (sample && dp.temp > 0.0f) ? (double) dp.temp : 0.0;
+                planners[seq_id].build_bfs(
+                        dp.id_last,
+                        tree_ids.data(),
+                        tree_scores.data(),
+                        planner_temp,
+                        avail_cells,
+                        eff_n_max,
+                        tree_floors,
+                        dflash2_rng[seq_id],
+                        *dp.tree,
+                        prob_temp_scale,
+                        prob_top_p);
+
+                if (!dp.tree->empty()) {
+                    result.clear();
+                    result.reserve(dp.tree->nodes.size() - 1);
+                    for (size_t ni = 1; ni < dp.tree->nodes.size(); ++ni) {
+                        result.push_back(dp.tree->nodes[ni].id);
+                    }
+                    if (dp.result_q) {
+                        dp.result_q->clear();
+                    }
+                    continue;
+                }
             }
 
             if (!sample && bellman_gamma > 0.0f && n_block_tokens > 2 && selector_top_k > 0) {
@@ -3775,7 +3921,7 @@ void common_speculative_draft(common_speculative * spec) {
             if (dp.drafting && !result.empty()) {
                 dp.drafting = false;
 
-                if (dp.n_max > 0) {
+                if (dp.n_max > 0 && (!dp.tree || dp.tree->empty())) {
                     if (!result.empty() && (int) result.size() > dp.n_max) {
                         SPC_DBG("truncating draft to %d tokens\n", dp.n_max);
                         result.resize(dp.n_max);
@@ -3796,7 +3942,7 @@ void common_speculative_draft(common_speculative * spec) {
                     spec->impl_last[seq_id] = impl.get();
 
                     impl->n_gen_drafts++;
-                    impl->n_gen_tokens += result.size();
+                    impl->n_gen_tokens += (!dp.tree || dp.tree->empty()) ? result.size() : (size_t) dp.tree->n_horizon;
                 }
             }
 
@@ -3853,6 +3999,15 @@ void common_speculative_accept(common_speculative * spec, llama_seq_id seq_id, u
         if (impl_other.get() != impl) {
             impl_other->accept(seq_id, n_accepted, true);
         }
+    }
+}
+
+void common_speculative_update_entropy(common_speculative * spec, llama_seq_id seq_id, float entropy) {
+    if (!spec) {
+        return;
+    }
+    for (auto & impl : spec->impls) {
+        impl->update_entropy(seq_id, entropy);
     }
 }
 

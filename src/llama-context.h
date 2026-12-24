@@ -142,6 +142,7 @@ struct llama_context {
     bool supports_state_row() const;
     void set_nextn_layer_offset(int32_t offset);
     void set_causal_attn(bool value);
+    void set_logits_top_k(int32_t top_k);
 
     void set_adapters_lora(llama_adapter_lora ** adapters, size_t n_adapters, float * scales);
 
@@ -417,6 +418,17 @@ private:
     };
 
     sampling_info sampling;
+
+    // Компактный буфер пакетного GPU top-k shortlist (до MAX_K кандидатов на выходную строку).
+    struct shortlist_info {
+        static constexpr uint32_t MAX_K = 256;
+
+        buffer_view<float>       logits     = {nullptr, 0};
+        buffer_view<llama_token> candidates = {nullptr, 0};
+        uint32_t                 k          = 0;
+    };
+
+    shortlist_info shortlist;
 
     // sequence embeddings output (map of [n_embd] vectors)
     // populated only when pooling_type != LLAMA_POOLING_TYPE_NONE

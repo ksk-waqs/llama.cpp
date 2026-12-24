@@ -1148,6 +1148,8 @@ llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch,
 }
 
 void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch & ubatch) {
+    last_sinfo = sinfo;
+
     // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
     if (other) {
         return;
@@ -1239,6 +1241,51 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch & 
 
         head = sinfo.idxs[s].back() + 1;
     }
+}
+
+void llama_kv_cache::set_tree_mask(const uint32_t * masks, uint32_t n_nodes) {
+    if (!masks || n_nodes == 0 || n_nodes > 32) {
+        tree_mask_n = 0;
+        return;
+    }
+    for (uint32_t i = 0; i < n_nodes; ++i) {
+        tree_mask[i] = masks[i];
+    }
+    tree_mask_n = n_nodes;
+}
+
+void llama_kv_cache::clear_tree_mask() {
+    tree_mask_n = 0;
+}
+
+bool llama_kv_cache::keep_tree_nodes(llama_seq_id seq_id, uint32_t keep_mask, uint32_t n_nodes) {
+    if (other) {
+        return true;
+    }
+    if (seq_id < 0 || (size_t) seq_id >= seq_to_stream.size() || n_nodes == 0 || n_nodes > 32) {
+        return false;
+    }
+    if (last_sinfo.empty() || last_sinfo.n_stream() != 1 || last_sinfo.idxs[0].size() != n_nodes) {
+        return false;
+    }
+
+    const uint32_t strm  = seq_to_stream[seq_id];
+    auto &         cells = v_cells[strm];
+    auto &         head  = v_heads[strm];
+
+    for (uint32_t k = 0; k < n_nodes; ++k) {
+        if ((keep_mask >> k) & 1u) {
+            continue;
+        }
+        const uint32_t idx = last_sinfo.idxs[0][k];
+        if (!cells.is_empty(idx) && cells.seq_has(idx, seq_id)) {
+            if (cells.seq_rm(idx, seq_id)) {
+                head = std::min(head, idx);
+            }
+        }
+    }
+
+    return true;
 }
 
 bool llama_kv_cache::get_can_shift() const {
@@ -1711,6 +1758,11 @@ struct args_set_input_attn_mask {
 
     // every token of a sequence reuses the mask row of the first one (dspark draft blocks)
     bool block_uniform;
+
+    // маска предков спекулятивного дерева для ячеек текущего ubatch
+    uint32_t         tree_mask_n;
+    const uint32_t * tree_mask;
+    const uint32_t * tree_cells;
 };
 
 template<typename T, bool causal, bool swa, bool is_2d, bool alibi>
@@ -1836,6 +1888,20 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
                         if (p0 + (int32_t) (n_swa + 32) >= seq_pos_min[seq_id]) {
                             idxs.push_back(c);
                         }
+                    }
+                }
+
+                // Внутри спекулятивного дерева запрос iq видит только свои ячейки-предки из текущего ubatch.
+                if (args.tree_mask_n > 0 && p0 >= seq_pos_min[seq_id]) {
+                    int32_t tree_k = -1;
+                    for (uint32_t tk = 0; tk < args.tree_mask_n; ++tk) {
+                        if (args.tree_cells[tk] == (uint32_t) j) {
+                            tree_k = (int32_t) tk;
+                            break;
+                        }
+                    }
+                    if (tree_k >= 0 && ((args.tree_mask[iq] >> tree_k) & 1u) == 0u) {
+                        goto skip;
                     }
                 }
 
@@ -1966,6 +2032,13 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const 
 
         //const int64_t t_start = ggml_time_us();
 
+        const bool use_tree = tree_mask_n > 0 &&
+                              tree_mask_n == ubatch->n_tokens &&
+                              n_stream == 1 &&
+                              !last_sinfo.empty() &&
+                              last_sinfo.n_stream() == 1 &&
+                              last_sinfo.idxs[0].size() == tree_mask_n;
+
         const args_set_input_attn_mask args = {
             /*.hparams          =*/ hparams,
             /*.ubatch           =*/ ubatch,
@@ -1978,6 +2051,9 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const 
             /*.n_tps            =*/ n_tps,
             /*.rows             =*/ rows,
             /*.block_uniform    =*/ attn_mask.block_uniform,
+            /*.tree_mask_n      =*/ use_tree ? tree_mask_n : 0u,
+            /*.tree_mask        =*/ use_tree ? tree_mask.data() : nullptr,
+            /*.tree_cells       =*/ use_tree ? last_sinfo.idxs[0].data() : nullptr,
         };
 
         if (dst->type == GGML_TYPE_F16) {

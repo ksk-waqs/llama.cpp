@@ -33,6 +33,7 @@
 //
 
 struct common_sampler;
+struct common_speculative_tree;
 
 // llama_sampler API overloads
 
@@ -54,6 +55,9 @@ void common_perf_print(const struct llama_context * ctx, const struct common_sam
 
 // get the underlying llama_sampler_chain
 struct llama_sampler * common_sampler_get(const struct common_sampler * gsmpl);
+
+// Возвращает безопасную ширину пакетного GPU top-k shortlist (64 или 256), либо 0, если нужен полный словарь.
+int32_t common_sampler_get_gpu_top_k(const struct common_sampler * gsmpl, const struct llama_model * model);
 
 // extended sampling implementation:
 //
@@ -87,6 +91,17 @@ std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sample
 
 // as above, but verifies by rejection sampling; draft_q holds the draft's candidates per token
 std::vector<llama_token> common_sampler_sample_and_accept_n_rejection(struct common_sampler * gsmpl, struct llama_context * ctx, const std::vector<int> & idxs, const llama_tokens & draft, const std::vector<std::vector<llama_token_data>> & draft_q, bool grammar_first = false);
+
+// Беспотерьная проверка спекулятивного дерева: проходит от корня (узел 0) по принятой или резервной ветви,
+// заполняет accepted_nodes индексами узлов дерева на выбранном пути и обновляет оценку энтропии entropy_ema.
+std::vector<llama_token> common_sampler_sample_and_accept_tree(
+        struct common_sampler           * gsmpl,
+        struct llama_context            * ctx,
+        const std::vector<int>          & idxs,
+        const common_speculative_tree   & tree,
+        std::vector<int32_t>            & accepted_nodes,
+        float                           * entropy_ema   = nullptr,
+        bool                              grammar_first = false);
 
 // assume idxs == [ 0, 1, 2, ..., draft.size() ]
 std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sampler * gsmpl, struct llama_context * ctx, const llama_tokens & draft, bool grammar_first = false);

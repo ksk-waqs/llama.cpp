@@ -999,6 +999,7 @@ struct llm_graph_params {
         }
 
         return
+            cparams.logits_top_k            == other.cparams.logits_top_k            &&
             cparams.embeddings              == other.cparams.embeddings              &&
             cparams.embeddings_nextn        == other.cparams.embeddings_nextn        &&
             cparams.embeddings_nextn_masked == other.cparams.embeddings_nextn_masked &&
@@ -1075,6 +1076,8 @@ public:
     ggml_tensor * t_embd_pooled = nullptr;
     ggml_tensor * t_embd_span   = nullptr; // [n_embd_out or 1, n_pooled], one row per span
     ggml_tensor * t_h_nextn     = nullptr; // [n_embd, n_outputs] hidden state before final output norm
+    ggml_tensor * t_shortlist_ids  = nullptr; // [k, n_outputs] индексы top-k логитов на GPU
+    ggml_tensor * t_shortlist_vals = nullptr; // [k, n_outputs] значения top-k логитов на GPU
 
     std::vector<ggml_tensor *> t_layer_inp;
 

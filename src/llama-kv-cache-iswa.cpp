@@ -162,6 +162,23 @@ llama_pos llama_kv_cache_iswa::seq_pos_max(llama_seq_id seq_id) const {
     return kv_swa->seq_pos_max(seq_id);
 }
 
+void llama_kv_cache_iswa::set_tree_mask(const uint32_t * masks, uint32_t n_nodes) {
+    kv_base->set_tree_mask(masks, n_nodes);
+    kv_swa ->set_tree_mask(masks, n_nodes);
+}
+
+void llama_kv_cache_iswa::clear_tree_mask() {
+    kv_base->clear_tree_mask();
+    kv_swa ->clear_tree_mask();
+}
+
+bool llama_kv_cache_iswa::keep_tree_nodes(llama_seq_id seq_id, uint32_t keep_mask, uint32_t n_nodes) {
+    bool res = true;
+    res = res & kv_base->keep_tree_nodes(seq_id, keep_mask, n_nodes);
+    res = res & kv_swa ->keep_tree_nodes(seq_id, keep_mask, n_nodes);
+    return res;
+}
+
 std::map<ggml_backend_buffer_type_t, size_t> llama_kv_cache_iswa::memory_breakdown() const {
     std::map<ggml_backend_buffer_type_t, size_t> mb = kv_base->memory_breakdown();
     for (const auto & buft_size : kv_swa->memory_breakdown()) {

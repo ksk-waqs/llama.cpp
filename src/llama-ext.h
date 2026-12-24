@@ -254,3 +254,11 @@ LLAMA_API int32_t llama_set_adapter_cvec_ablate_scale(
                        float   scale);
 
 LLAMA_API float llama_get_adapter_cvec_ablate_scale(const struct llama_context * ctx);
+
+// Пакетный отбор top-k логитов на устройстве (0 — отключён, выгружается полный словарь).
+LLAMA_API void llama_set_logits_top_k(struct llama_context * ctx, int32_t top_k);
+
+// Управление маской предков и удержанием принятой ветви спекулятивного дерева в KV-кэше.
+LLAMA_API void llama_memory_set_tree_mask  (llama_memory_t mem, const uint32_t * masks, uint32_t n_nodes);
+LLAMA_API void llama_memory_clear_tree_mask(llama_memory_t mem);
+LLAMA_API bool llama_memory_keep_tree_nodes(llama_memory_t mem, llama_seq_id seq_id, uint32_t keep_mask, uint32_t n_nodes);

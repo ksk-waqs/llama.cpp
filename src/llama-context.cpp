@@ -1102,6 +1102,13 @@ void llama_context::sched_reserve() {
 
     const uint32_t n_outputs_pp = std::min(n_tokens, cparams.n_outputs_max);
 
+    // Резервируем вычислительный буфер с учётом узлов пакетного shortlist (до 256 кандидатов),
+    // чтобы переключение logits_top_k между запросами не вызывало перевыделения графа.
+    const int32_t logits_top_k_save = cparams.logits_top_k;
+    if (!cparams.embeddings && !cparams.training && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT) {
+        cparams.logits_top_k = std::max<int32_t>(cparams.logits_top_k, (int32_t) shortlist_info::MAX_K);
+    }
+
     // reserve pp (prompt processing) graph first so that buffers are only allocated once
     {
         auto * gf = graph_reserve(n_tokens, n_seqs, n_outputs_pp, mctx.get(),
@@ -1175,9 +1182,12 @@ void llama_context::sched_reserve() {
         };
 
         if (!gf) {
+            cparams.logits_top_k = logits_top_k_save;
             throw std::runtime_error("failed to allocate compute pp buffers");
         }
     }
+
+    cparams.logits_top_k = logits_top_k_save;
 
     for (size_t i = 0; i < backend_ptrs.size(); ++i) {
         ggml_backend_t             backend = backend_ptrs[i];
@@ -1577,6 +1587,16 @@ float * llama_context::get_sampled_probs_ith(int32_t idx) {
 float * llama_context::get_sampled_logits_ith(int32_t idx) {
     output_reorder();
 
+    if (sampling.samplers.empty() && shortlist.k > 0 && shortlist.logits.has_data()) {
+        try {
+            const int64_t row = output_resolve_row(idx);
+            return shortlist.logits.data + row * shortlist.k;
+        } catch (const std::exception & err) {
+            LLAMA_LOG_ERROR("%s: invalid shortlist logits id %d, reason: %s\n", __func__, idx, err.what());
+            return nullptr;
+        }
+    }
+
     if (!sampling.logits.has_data()) {
         return nullptr;
     }
@@ -1596,6 +1616,15 @@ float * llama_context::get_sampled_logits_ith(int32_t idx) {
 const llama_token * llama_context::get_sampled_candidates_ith(int32_t idx) {
     output_reorder();
 
+    if (sampling.samplers.empty() && shortlist.k > 0 && shortlist.candidates.has_data()) {
+        try {
+            const int64_t row = output_resolve_row(idx);
+            return shortlist.candidates.data + row * shortlist.k;
+        } catch (const std::exception & err) {
+            GGML_UNUSED(err);
+        }
+    }
+
     try {
         const int64_t row = output_resolve_row(idx);
         if (sampling.candidates.has_data() &&
@@ -1613,6 +1642,16 @@ const llama_token * llama_context::get_sampled_candidates_ith(int32_t idx) {
 
 size_t llama_context::get_sampled_candidates_count(int32_t idx) {
     output_reorder();
+
+    if (sampling.samplers.empty() && shortlist.k > 0 && shortlist.candidates.has_data()) {
+        try {
+            (void) output_resolve_row(idx);
+            return shortlist.k;
+        } catch (const std::exception & err) {
+            LLAMA_LOG_ERROR("%s: invalid shortlist candidates count id %d, reason: %s\n", __func__, idx, err.what());
+            return 0;
+        }
+    }
 
     if (!sampling.candidates.has_data()) {
         return 0;
@@ -1632,6 +1671,16 @@ size_t llama_context::get_sampled_candidates_count(int32_t idx) {
 
 size_t llama_context::get_sampled_logits_count(int32_t idx) {
     output_reorder();
+
+    if (sampling.samplers.empty() && shortlist.k > 0 && shortlist.logits.has_data()) {
+        try {
+            (void) output_resolve_row(idx);
+            return shortlist.k;
+        } catch (const std::exception & err) {
+            LLAMA_LOG_ERROR("%s: invalid shortlist logits count id %d, reason: %s\n", __func__, idx, err.what());
+            return 0;
+        }
+    }
 
     if (!sampling.logits.has_data()) {
         return model.vocab.n_tokens();
@@ -2018,6 +2067,11 @@ void llama_context::set_causal_attn(bool value) {
     cparams.causal_attn = value;
 }
 
+void llama_context::set_logits_top_k(int32_t top_k) {
+    const int32_t clamped = top_k > 0 ? std::min<int32_t>(top_k, (int32_t) shortlist_info::MAX_K) : 0;
+    cparams.logits_top_k = clamped;
+}
+
 bool llama_context::get_causal_attn() const {
     return cparams.causal_attn;
 }
@@ -2338,11 +2392,13 @@ int llama_context::encode(const llama_batch_ext & batch_inp) {
     };
 
     const auto & out_ids = balloc->get_out_ids();
+    output_ids.assign(output_ids.size(), -1);
     for (uint32_t i = 0; i < n_outputs_all; ++i) {
         output_ids[out_ids[i]] = i;
     }
 
     n_outputs = n_outputs_all;
+    shortlist.k = 0;
 
     const auto causal_attn_org = cparams.causal_attn;
 
@@ -2534,6 +2590,16 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         return encode(batch_inp);
     }
 
+    // Гарантированный сброс одноразовой маски спекулятивного дерева по завершении decode().
+    struct tree_mask_guard_t {
+        llama_memory_i * mem;
+        ~tree_mask_guard_t() {
+            if (mem) {
+                mem->clear_tree_mask();
+            }
+        }
+    } tree_mask_guard { memory.get() };
+
     if (batch_inp.tokens.empty()) {
         LLAMA_LOG_ERROR("%s: n_tokens == 0\n", __func__);
         return -1;
@@ -2721,6 +2787,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
     int64_t n_outputs_prev = 0;
     int64_t n_tokens_prev  = 0;
+    shortlist.k = 0;
 
     // ordering for the layer input device buffer
     llama_context * inject_src     = has_embd_row ? cparams.ctx_other : nullptr;
@@ -2825,8 +2892,28 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
         auto * t_embd_span = cparams.embeddings && ubatch.span ? res->get_embd_span() : nullptr;
 
-        // extract logits
-        if (logits.data && t_logits && n_outputs > 0 && needs_raw_logits(ubatch, sampling.samplers)) {
+        // extract logits (либо компактный GPU top-k shortlist без копирования всех n_vocab логитов)
+        if (n_outputs > 0 && res->t_shortlist_vals && res->t_shortlist_ids &&
+                shortlist.logits.has_data() && shortlist.candidates.has_data()) {
+            const uint32_t k = (uint32_t) res->t_shortlist_vals->ne[0];
+            GGML_ASSERT(k > 0 && k <= shortlist_info::MAX_K);
+            GGML_ASSERT(shortlist.k == 0 || shortlist.k == k);
+            shortlist.k = k;
+
+            GGML_ASSERT(n_outputs_prev + n_outputs <= n_outputs_all);
+            GGML_ASSERT((size_t) (n_outputs_prev + n_outputs) * k <= shortlist.logits.size);
+            GGML_ASSERT((size_t) (n_outputs_prev + n_outputs) * k <= shortlist.candidates.size);
+
+            ggml_backend_t backend_vals = ggml_backend_sched_get_tensor_backend(sched.get(), res->t_shortlist_vals);
+            ggml_backend_t backend_ids  = ggml_backend_sched_get_tensor_backend(sched.get(), res->t_shortlist_ids);
+            GGML_ASSERT(backend_vals != nullptr && backend_ids != nullptr);
+
+            ggml_backend_tensor_get_async(backend_vals, res->t_shortlist_vals,
+                    shortlist.logits.data + n_outputs_prev * k, 0, (size_t) n_outputs * k * sizeof(float));
+            ggml_backend_tensor_get_async(backend_ids, res->t_shortlist_ids,
+                    shortlist.candidates.data + n_outputs_prev * k, 0, (size_t) n_outputs * k * sizeof(llama_token));
+        } else if (logits.data && t_logits && n_outputs > 0 && needs_raw_logits(ubatch, sampling.samplers)) {
+            shortlist.k = 0;
             ggml_backend_t backend_res = ggml_backend_sched_get_tensor_backend(sched.get(), t_logits);
             GGML_ASSERT(backend_res != nullptr);
             GGML_ASSERT(logits.data != nullptr);
@@ -3085,10 +3172,12 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
         output_ids.resize(n_batch);
     }
 
+    const size_t shortlist_count = has_logits ? (size_t) shortlist_info::MAX_K * n_outputs_max : 0;
+
     const size_t prev_size = buf_output ? ggml_backend_buffer_get_size(buf_output.get()) : 0;
     const size_t new_size  =
-        (logits.size + embd.size + embd_nextn.size + embd_layer_inp_float_count + backend_float_count) * sizeof(float) +
-        (                                                                         backend_token_count) * sizeof(llama_token);
+        (logits.size + embd.size + embd_nextn.size + embd_layer_inp_float_count + backend_float_count + shortlist_count) * sizeof(float) +
+        (                                                                         backend_token_count + shortlist_count) * sizeof(llama_token);
 
     // alloc only when more than the current capacity is required
     // TODO: also consider shrinking the buffer
@@ -3184,6 +3273,18 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
         sampling.candidates_count.clear();
     }
 
+    if (shortlist_count > 0) {
+        shortlist.logits = {(float *) (base + offset), shortlist_count};
+        offset += shortlist_count * sizeof(float);
+
+        shortlist.candidates = {(llama_token *) (base + offset), shortlist_count};
+        offset += shortlist_count * sizeof(llama_token);
+    } else {
+        shortlist.logits     = {nullptr, 0};
+        shortlist.candidates = {nullptr, 0};
+    }
+    shortlist.k = 0;
+
     // set all ids as invalid (negative)
     std::fill(output_ids.begin(), output_ids.end(), -1);
 
@@ -3240,7 +3341,13 @@ void llama_context::output_reorder() {
         const uint64_t i0 = output_swaps[s].i0;
         const uint64_t i1 = output_swaps[s].i1;
 
-        if (logits.size > 0) {
+        if (shortlist.k > 0) {
+            const uint64_t sk = shortlist.k;
+            for (uint64_t k = 0; k < sk; ++k) {
+                std::swap(shortlist.logits.data[i0*sk + k],     shortlist.logits.data[i1*sk + k]);
+                std::swap(shortlist.candidates.data[i0*sk + k], shortlist.candidates.data[i1*sk + k]);
+            }
+        } else if (logits.size > 0) {
             for (uint64_t k = 0; k < n_vocab; k++) {
                 std::swap(logits.data[i0*n_vocab + k], logits.data[i1*n_vocab + k]);
             }
@@ -3317,7 +3424,7 @@ void llama_context::output_reorder() {
 //
 
 uint32_t llama_context::graph_max_nodes() const {
-    uint32_t res = std::max<uint32_t>(1024u, model.graph_nodes_per_tensor()*model.n_tensors());
+    uint32_t res = std::max<uint32_t>(1024u, model.graph_nodes_per_tensor()*model.n_tensors()) + 16u;
     for (const auto & lora : model.loras) {
         res += lora->get_n_nodes();
     }
@@ -5437,6 +5544,31 @@ int32_t llama_set_adapter_cvec_ablate_scale(
 
 float llama_get_adapter_cvec_ablate_scale(const llama_context * ctx) {
     return ctx ? ctx->get_adapter_cvec_ablate_scale() : 0.0f;
+}
+
+void llama_set_logits_top_k(llama_context * ctx, int32_t top_k) {
+    if (ctx) {
+        ctx->set_logits_top_k(top_k);
+    }
+}
+
+void llama_memory_set_tree_mask(llama_memory_t mem, const uint32_t * masks, uint32_t n_nodes) {
+    if (mem) {
+        mem->set_tree_mask(masks, n_nodes);
+    }
+}
+
+void llama_memory_clear_tree_mask(llama_memory_t mem) {
+    if (mem) {
+        mem->clear_tree_mask();
+    }
+}
+
+bool llama_memory_keep_tree_nodes(llama_memory_t mem, llama_seq_id seq_id, uint32_t keep_mask, uint32_t n_nodes) {
+    if (!mem) {
+        return false;
+    }
+    return mem->keep_tree_nodes(seq_id, keep_mask, n_nodes);
 }
 
 //
