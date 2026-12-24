@@ -2070,18 +2070,24 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
             return false;
         }
         const auto & part = sched->splits[i];
-        if (part.backend_id != 0 || !part.graph.n_nodes || part.n_inputs != 3) {
+        if (part.backend_id != 0 || !part.graph.n_nodes || (part.n_inputs != 3 && part.n_inputs != 1)) {
             return false;
         }
         const auto * mm = part.graph.nodes[0];
-        if (mm->op != GGML_OP_MUL_MAT || mm->src[0] != part.inputs[0].copy ||
-                mm->src[2] != part.inputs[1].copy || mm->src[3] != part.inputs[2].copy) {
+        if (mm->op != GGML_OP_MUL_MAT || mm->src[0] != part.inputs[0].copy) {
+            return false;
+        }
+        if (part.n_inputs == 3
+                ? (mm->src[2] != part.inputs[1].copy || mm->src[3] != part.inputs[2].copy)
+                : (mm->src[2] != nullptr || mm->src[3] != nullptr)) {
             return false;
         }
         for (int j = 0; j < part.n_inputs; ++j) {
             const auto & item = part.inputs[j];
             const auto * src = item.tensor;
-            if (j == 0 ? src->type != GGML_TYPE_NVFP4 : src->type != GGML_TYPE_F32 || !ggml_is_scalar(src)) {
+            if (j == 0
+                    ? (part.n_inputs == 3 ? src->type != GGML_TYPE_NVFP4 : !ggml_is_quantized(src->type))
+                    : (src->type != GGML_TYPE_F32 || !ggml_is_scalar(src))) {
                 return false;
             }
             if (!item.is_split_copy || src->view_src || src->op != GGML_OP_NONE ||

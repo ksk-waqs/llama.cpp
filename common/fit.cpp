@@ -354,8 +354,9 @@ static void common_params_fit_impl(
                     LOG_INF("%s: measured draft memory with the target context\n", __func__);
                     const char * opt = std::getenv("LLAMA_GLIMMER_FIT_FFN");
                     char arch[64] = {};
+                    const auto ftype = llama_model_ftype(parent.model.get());
                     glimmer_ffn = opt && std::string(opt) == "1" &&
-                        llama_model_ftype(parent.model.get()) == LLAMA_FTYPE_MOSTLY_NVFP4 &&
+                        (ftype == LLAMA_FTYPE_MOSTLY_NVFP4 || ftype == LLAMA_FTYPE_MOSTLY_IQ3_XXS) &&
                         llama_model_meta_val_str(parent.model.get(), "general.architecture", arch, sizeof(arch)) > 0 &&
                         std::string(arch) == "muse-glimmer";
                 }
@@ -807,8 +808,10 @@ static void common_params_fit_impl(
             // следующую пробу. Итоговая раскладка всегда проверена измерением.
             while (hi - lo > 1) {
                 const int64_t span = large - small;
-                const int step = int(((large - budget) * (hi - lo) + span - 1) / span);
-                const int mid = std::min(hi - 1, lo + step);
+                const int step = span > 0
+                    ? std::max(1, int(((large - budget) * (hi - lo) + span - 1) / span))
+                    : (hi - lo) / 2;
+                const int mid = std::min(hi - 1, std::max(lo + 1, lo + step));
                 const int64_t used = measure(mid);
                 if (used > budget) {
                     lo = mid;

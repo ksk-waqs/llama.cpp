@@ -48,13 +48,38 @@ common_chat_params common_chat_params_init_muse_glimmer(const common_chat_templa
     // Constrained grammar whenever tools are offered or a response format is requested.
     auto include_grammar     = has_response_format || (has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE);
 
+    if (!inputs.enable_thinking && !inputs.has_continuation()) {
+        const std::string needle = "Reasoning strength: ";
+        for (auto & part : data.prompt.parts) {
+            if (part.is_input()) {
+                continue;
+            }
+            size_t pos = 0;
+            while ((pos = part.text.find(needle, pos)) != std::string::npos) {
+                const size_t num_beg = pos + needle.size();
+                size_t num_end = num_beg;
+                while (num_end < part.text.size() && part.text[num_end] >= '0' && part.text[num_end] <= '9') {
+                    ++num_end;
+                }
+                if (num_end > num_beg && num_end < part.text.size() && part.text[num_end] == '.') {
+                    part.text.replace(num_beg, num_end - num_beg, "0");
+                }
+                pos = num_beg + 1;
+            }
+        }
+        if (!include_grammar && inputs.add_generation_prompt) {
+            data.prompt.append(" to=user<|message|>");
+            data.generation_prompt = "<|start|>assistant to=user<|message|>";
+        }
+    }
+
     data.parser = build_chat_peg_parser(inputs.specials, [&](common_chat_peg_builder & p) {
         auto start_token = p.token("<|start|>");
         auto message     = p.token("<|message|>");
         auto eom         = p.token("<|eom|>");
         auto start       = p.rule("start", start_token + p.literal("assistant"));
 
-        if (!extract_reasoning && !include_grammar) {
+        if (!extract_reasoning && !include_grammar && inputs.enable_thinking) {
             return start + p.content(p.rest());
         }
 
@@ -63,7 +88,10 @@ common_chat_params common_chat_params_init_muse_glimmer(const common_chat_templa
         } else {
             p.rule("analysis", p.literal(" to=self") + message + p.content(p.until(eom)) + eom);
         }
-        auto analysis = p.ref("analysis");
+        auto analysis         = p.ref("analysis");
+        auto reasoning_prefix = (inputs.enable_thinking || inputs.has_continuation())
+            ? p.zero_or_more(start + analysis)
+            : p.eps();
 
         auto recipient  = p.optional(p.literal(" to=user"));
         auto final_msg  = p.rule("final", recipient + message + p.content(p.until(eom)));
@@ -74,7 +102,7 @@ common_chat_params common_chat_params_init_muse_glimmer(const common_chat_templa
                 recipient + message +
                 ((p.literal("```json") + p.space() + response_json + p.space() + p.literal("```")) | response_json));
 
-            return p.zero_or_more(start + analysis) + start + response_format;
+            return reasoning_prefix + start + response_format;
         }
 
         if (has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE) {
@@ -120,13 +148,13 @@ common_chat_params common_chat_params_init_muse_glimmer(const common_chat_templa
             auto tool_calls = p.rule("tool-calls", tool_choice + more);
 
             if (inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED) {
-                return p.zero_or_more(start + analysis) + tool_calls;
+                return reasoning_prefix + tool_calls;
             }
             auto trailing_calls = p.optional(eom + tool_calls);
-            return p.zero_or_more(start + analysis) + (tool_calls | (start + final_msg + trailing_calls));
+            return reasoning_prefix + (tool_calls | (start + final_msg + trailing_calls));
         }
 
-        return p.zero_or_more(start + analysis) + start + final_msg;
+        return reasoning_prefix + start + final_msg;
     });
 
     if (include_grammar) {

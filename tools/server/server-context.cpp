@@ -1206,6 +1206,9 @@ private:
     bool share_prompt_exact = false;
 
     common_speculative_ptr spec;
+    bool spec_deferred_inject = false;
+    bool spec_swa_skip_prefill = false;
+    bool spec_defer_inject_enabled = false;
 
     bool add_bos_token = true;
 
@@ -1648,6 +1651,12 @@ private:
         if (ctx_tgt_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_NO) {
             try {
                 spec.reset(common_speculative_init(params_base.speculative, params_base.n_parallel));
+                if (spec) {
+                    const char * env_skip = std::getenv("LLAMA_DFLASH_SWA_SKIP_PREFILL");
+                    spec_swa_skip_prefill = env_skip != nullptr && std::atoi(env_skip) != 0;
+                    const char * env_defer = std::getenv("LLAMA_DFLASH_DEFER_INJECT");
+                    spec_defer_inject_enabled = env_defer != nullptr && std::atoi(env_defer) != 0;
+                }
             } catch (const std::exception & e) {
                 SRV_ERR("failed to initialize speculative decoding context: %s\n", e.what());
                 if (params_base.speculative.has_synth()) {
@@ -5205,16 +5214,38 @@ private:
         //       for now, always re-evaluate for simplicity
         //       ref: https://github.com/ggml-org/llama.cpp/pull/22728#issuecomment-4400925384
         if (spec) {
-            bool ok = true;
-            queue_tasks.yield_to_queue([&]() {
-                ok = common_speculative_process(spec.get(), batch.view);
-            });
+            spec_deferred_inject = false;
+            bool skip_spec_prefill = false;
+            if (spec_swa_skip_prefill && !has_output && slots.size() == 1) {
+                const auto & s = slots[0];
+                const size_t total_toks = s.task ? s.task->tokens.size() : 0;
+                const size_t done_toks  = s.prompt.n_tokens();
+                const size_t guard      = 2048 + (size_t) llama_n_batch(ctx_tgt);
+                if (s.state == SLOT_STATE_PROCESSING_PROMPT && total_toks > done_toks + guard) {
+                    skip_spec_prefill = true;
+                }
+            }
+            if (!skip_spec_prefill && spec_defer_inject_enabled && has_output && slots.size() == 1 && !batch.has_embd()) {
+                const auto & s = slots[0];
+                if (s.state == SLOT_STATE_GENERATING && s.can_speculate() && !s.spec_is_replay &&
+                        !s.spec_draft.empty() && !s.spec_i_batch.empty() &&
+                        batch.view.size() == (int32_t) (s.spec_draft.size() + 1)) {
+                    spec_deferred_inject = true;
+                    skip_spec_prefill = true;
+                }
+            }
+            if (!skip_spec_prefill) {
+                bool ok = true;
+                queue_tasks.yield_to_queue([&]() {
+                    ok = common_speculative_process(spec.get(), batch.view);
+                });
 
-            if (!ok) {
-                SRV_ERR("%s", "failed to process speculative batch\n");
+                if (!ok) {
+                    SRV_ERR("%s", "failed to process speculative batch\n");
 
-                // TODO: handle error
-                throw std::runtime_error("failed to process speculative batch");
+                    // TODO: handle error
+                    throw std::runtime_error("failed to process speculative batch");
+                }
             }
         }
 
@@ -5443,6 +5474,7 @@ private:
 
                         slot.prompt.tokens.keep_first(ckpt.n_tokens);
                         common_sampler_copy(smpl_save.get(), slot.smpl.get());
+                        spec_deferred_inject = false;
 
                         return;
                     }
@@ -5487,6 +5519,22 @@ private:
             SLT_DBG(slot, "add accepted tokens: sampled=%d, ids.size=%zu, n_draft=%zu\n", slot.sampled, ids.size(), n_draft);
 
             slot.mem.seq_rm(slot.id, slot.prompt.tokens.pos_next(), -1);
+
+            if (spec_deferred_inject) {
+                spec_deferred_inject = false;
+                const size_t n_keep = std::min<size_t>(n_accepted + 1, (size_t) batch.view.size());
+                if (n_keep > 0) {
+                    batch.view.tokens.resize(n_keep);
+                    bool ok = true;
+                    queue_tasks.yield_to_queue([&]() {
+                        ok = common_speculative_process(spec.get(), batch.view);
+                    });
+                    if (!ok) {
+                        SRV_ERR("%s", "failed to process deferred speculative batch\n");
+                        throw std::runtime_error("failed to process deferred speculative batch");
+                    }
+                }
+            }
 
             for (size_t i = 0; i < ids.size(); ++i) {
                 completion_token_output result;

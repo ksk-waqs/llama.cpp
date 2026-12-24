@@ -876,9 +876,11 @@ void llama_context::sched_new(const sched_params & params) {
     // Плотная Glimmer без кэша экспертов не использует sched_copy_experts.
     // У --fit и рабочего графа должен совпадать срок жизни буферов копий.
     const char * upload = std::getenv("LLAMA_GLIMMER_PREFETCH");
+    const auto ftype = llama_model_ftype(&model);
     const bool upload_weights = upload && strcmp(upload, "1") == 0 && !parent && !sched_child &&
             !params.parallel && params.op_offload && !moe_cache && !opt_ctx && !cparams.training && !cparams.cb_eval &&
-            model.arch == LLM_ARCH_MUSE_GLIMMER && llama_model_ftype(&model) == LLAMA_FTYPE_MOSTLY_NVFP4 &&
+            model.arch == LLM_ARCH_MUSE_GLIMMER &&
+            (ftype == LLAMA_FTYPE_MOSTLY_NVFP4 || ftype == LLAMA_FTYPE_MOSTLY_IQ3_XXS) &&
             model.hparams.n_expert == 0 && model.n_devices() == 1 &&
             model.n_gpu_layers() > model.hparams.n_layer_all && ggml_backend_sched_enable_weight_prefetch(sched.get());
     if (!upload_weights) {

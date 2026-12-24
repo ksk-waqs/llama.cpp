@@ -51,10 +51,43 @@ common_chat_params common_chat_params_init_muse_spark(const common_chat_template
     // Constrained grammar whenever tools are offered or a response format is requested.
     auto include_grammar     = has_response_format || (has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE);
 
+    if (!inputs.enable_thinking && !inputs.has_continuation()) {
+        const std::string needle = "Reasoning strength: ";
+        const std::string self_bullet = "- \"self\": private reasoning and tool planning.\n";
+        const std::string valid_self  = "# Valid recipients: \"self\", ";
+        for (auto & part : data.prompt.parts) {
+            if (part.is_input()) {
+                continue;
+            }
+            size_t pos = 0;
+            while ((pos = part.text.find(needle, pos)) != std::string::npos) {
+                const size_t num_beg = pos + needle.size();
+                size_t num_end = num_beg;
+                while (num_end < part.text.size() && part.text[num_end] >= '0' && part.text[num_end] <= '9') {
+                    ++num_end;
+                }
+                if (num_end > num_beg && num_end < part.text.size() && part.text[num_end] == '.') {
+                    part.text.replace(num_beg, num_end - num_beg, "0");
+                }
+                pos = num_beg + 1;
+            }
+            if ((pos = part.text.find(self_bullet)) != std::string::npos) {
+                part.text.erase(pos, self_bullet.size());
+            }
+            if ((pos = part.text.find(valid_self)) != std::string::npos) {
+                part.text.replace(pos, valid_self.size(), "# Valid recipients: ");
+            }
+        }
+        if (!include_grammar && inputs.add_generation_prompt) {
+            data.prompt.append(" to=user<|message|>");
+            data.generation_prompt = "<|start|>assistant to=user<|message|>";
+        }
+    }
+
     data.parser = build_chat_peg_parser([&](common_chat_peg_builder & p) {
         auto start = p.rule("start", p.literal("<|start|>assistant"));
 
-        if (!extract_reasoning && !include_grammar) {
+        if (!extract_reasoning && !include_grammar && inputs.enable_thinking) {
             return start + p.content(p.rest());
         }
 
@@ -82,7 +115,10 @@ common_chat_params common_chat_params_init_muse_spark(const common_chat_template
                 recipient + p.literal("<|message|>") +
                 ((p.literal("```json") + p.space() + response_json + p.space() + p.literal("```")) | response_json));
 
-            return p.zero_or_more(start + analysis) + start + response_format;
+            auto reasoning_prefix = (inputs.enable_thinking || inputs.has_continuation())
+                ? p.zero_or_more(start + analysis)
+                : p.eps();
+            return reasoning_prefix + start + response_format;
         }
 
         if (has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE) {

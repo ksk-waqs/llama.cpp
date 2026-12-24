@@ -1089,10 +1089,16 @@ protected:
         const int32_t n_swa_dft = llama_model_n_swa(model_dft);
 
         {
-            const bool is_swa_bounded = n_swa_dft > 1 && llama_model_meta_val_str(model_dft, "dflash.hyper_connection.count", nullptr, 0) >= 0;
+            const char * env_swa = getenv("LLAMA_DFLASH_SWA_BOUND");
+            const bool allow_pure_swa = env_swa != nullptr && atoi(env_swa) != 0;
+            const bool is_swa_bounded = n_swa_dft > 1 && (
+                llama_model_meta_val_str(model_dft, "dflash.hyper_connection.count", nullptr, 0) >= 0 ||
+                (allow_pure_swa && llama_model_n_layer(model_dft) == llama_model_n_layer_swa(model_dft))
+            );
             if (is_swa_bounded) {
                 GGML_ASSERT(llama_model_n_layer(model_dft) == llama_model_n_layer_swa(model_dft));
                 swa_bound = n_swa_dft - 1 + (int32_t) llama_n_rs_seq(ctx_tgt);
+                LOG_INF("%s: DFlash SWA-bounded prefill enabled (swa_bound=%d)\n", __func__, swa_bound);
             }
         }
 
@@ -1267,7 +1273,7 @@ public:
                         (int64_t) pos_max - (int64_t) batch_in.tokens[i_batch_beg[seq_id] + start_offset - 1].pos[0] < swa_bound) {
                     --start_offset;
                 }
-                if (start_offset > 0) {
+                if (start_offset < n_rows) {
                     const llama_pos p_first = batch_in.tokens[i_batch_beg[seq_id] + start_offset].pos[0];
                     const llama_pos p_last  = llama_memory_seq_pos_max(llama_get_memory(ctx_dft), seq_id);
                     if (p_last >= 0 && p_first != p_last + 1) {
@@ -1696,6 +1702,14 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
     std::vector<int32_t> i_block_beg;
     std::vector<float>   probs;
     std::vector<int32_t> sorted_idx;
+    std::vector<float>   dp_next;
+    std::vector<float>   dp_curr;
+    std::vector<int32_t> best_k;
+    std::vector<float>   best_p;
+
+    float bellman_gamma   = 0.0f;
+    float prob_temp_scale = 1.0f;
+    float prob_top_p      = 1.0f;
 
     // probabilistic drafting: one generator per sequence and the seed it was last seeded with (-1: reseed)
     std::vector<std::mt19937> dflash2_rng;
@@ -1707,6 +1721,15 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
         selector_top_k = llama_model_dflash_selector_top_k(llama_get_model(this->params.ctx_dft));
         dflash2_rng.resize(n_seq);
         dflash2_seed.assign(n_seq, -1);
+        if (const char * env = getenv("LLAMA_DFLASH2_BELLMAN_GAMMA")) {
+            bellman_gamma = (float) atof(env);
+        }
+        if (const char * env = getenv("LLAMA_DFLASH2_PROB_TEMP_SCALE")) {
+            prob_temp_scale = (float) atof(env);
+        }
+        if (const char * env = getenv("LLAMA_DFLASH2_PROB_TOP_P")) {
+            prob_top_p = (float) atof(env);
+        }
 
         // DFlash2 reads its selector lattice from h_nextn and never consumes raw logits
         init({
@@ -1786,54 +1809,142 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                 dflash2_rng[seq_id].seed(dp.seed == LLAMA_DEFAULT_SEED ? std::random_device{}() : dp.seed ^ 0x85ebca6bu);
             }
 
-            int32_t predecessor = 0;
-            for (int32_t i = 1; i < n_block_tokens; ++i) {
-                const float * row = lattice + (size_t) (beg + i) * n_embd_dec;
+            if (!sample && bellman_gamma > 0.0f && n_block_tokens > 2 && selector_top_k > 0) {
                 const int32_t top_k = selector_top_k;
-                const float * scores = row + top_k + (size_t) predecessor * top_k;
+                dp_next.assign(top_k, 0.0f);
+                dp_curr.assign(top_k, 0.0f);
+                best_k.assign((size_t) n_block_tokens * top_k, 0);
+                best_p.assign((size_t) n_block_tokens * top_k, 0.0f);
+                probs.resize(top_k);
 
-                predecessor = (int32_t) std::distance(scores,
-                        std::max_element(scores, scores + top_k));
-                if (params.p_min > 0.0f || sample) {
-                    // softmax(scores / temp) at the argmax, i.e. 1 / sum(exp((s_k - s_max) / temp))
-                    probs.resize(top_k);
-                    float sum = 0.0f;
-                    for (int32_t k = 0; k < top_k; ++k) {
-                        probs[k] = std::exp((scores[k] - scores[predecessor]) / temp);
-                        sum += probs[k];
+                for (int32_t i = n_block_tokens - 1; i >= 1; --i) {
+                    const float * row = lattice + (size_t) (beg + i) * n_embd_dec;
+                    const int32_t n_prev = (i == 1) ? 1 : top_k;
+                    for (int32_t prev = 0; prev < n_prev; ++prev) {
+                        const float * scores = row + top_k + (size_t) prev * top_k;
+                        float s_max = scores[0];
+                        for (int32_t k = 1; k < top_k; ++k) {
+                            if (scores[k] > s_max) {
+                                s_max = scores[k];
+                            }
+                        }
+                        float sum = 0.0f;
+                        for (int32_t k = 0; k < top_k; ++k) {
+                            probs[k] = std::exp((scores[k] - s_max) / temp);
+                            sum += probs[k];
+                        }
+                        const float inv_sum = 1.0f / sum;
+                        float best_val = -1.0f;
+                        int32_t arg_k = 0;
+                        float arg_p = 0.0f;
+                        for (int32_t k = 0; k < top_k; ++k) {
+                            const float pk = probs[k] * inv_sum;
+                            const float val = pk * (1.0f + bellman_gamma * dp_next[k]);
+                            if (val > best_val) {
+                                best_val = val;
+                                arg_k = k;
+                                arg_p = pk;
+                            }
+                        }
+                        dp_curr[prev] = best_val;
+                        best_k[(size_t) i * top_k + prev] = arg_k;
+                        best_p[(size_t) i * top_k + prev] = arg_p;
                     }
-                    if (1.0f / sum < params.p_min) {
+                    dp_next.swap(dp_curr);
+                }
+
+                int32_t predecessor = 0;
+                for (int32_t i = 1; i < n_block_tokens; ++i) {
+                    const float * row = lattice + (size_t) (beg + i) * n_embd_dec;
+                    const int32_t chosen = best_k[(size_t) i * top_k + predecessor];
+                    const float   p_ch   = best_p[(size_t) i * top_k + predecessor];
+                    if (params.p_min > 0.0f && p_ch < params.p_min) {
                         break;
                     }
-                    for (int32_t k = 0; k < top_k; ++k) {
-                        probs[k] /= sum;
-                    }
+                    predecessor = chosen;
+                    result.push_back((llama_token) row[predecessor]);
                 }
-                if (sample) {
-                    // ggml_top_k leaves candidates unordered, so walk them by token id to keep a seed's draft stable
-                    sorted_idx.resize(top_k);
-                    for (int32_t k = 0; k < top_k; ++k) {
-                        sorted_idx[k] = k;
-                    }
-                    std::sort(sorted_idx.begin(), sorted_idx.end(), [row](int32_t a, int32_t b) { return row[a] < row[b]; });
+            } else {
+                const float eff_temp = (sample && prob_temp_scale != 1.0f)
+                    ? std::max(1e-4f, temp * prob_temp_scale)
+                    : temp;
+                int32_t predecessor = 0;
+                for (int32_t i = 1; i < n_block_tokens; ++i) {
+                    const float * row = lattice + (size_t) (beg + i) * n_embd_dec;
+                    const int32_t top_k = selector_top_k;
+                    const float * scores = row + top_k + (size_t) predecessor * top_k;
 
-                    // a round-off overshoot keeps the argmax, which has q > 0
-                    double u = std::uniform_real_distribution<double>(0.0, 1.0)(dflash2_rng[seq_id]);
-                    for (const int32_t k : sorted_idx) {
-                        u -= probs[k];
-                        if (u < 0.0) {
-                            predecessor = k;
+                    predecessor = (int32_t) std::distance(scores,
+                            std::max_element(scores, scores + top_k));
+                    if (params.p_min > 0.0f || sample) {
+                        // softmax(scores / eff_temp) at the argmax, i.e. 1 / sum(exp((s_k - s_max) / eff_temp))
+                        probs.resize(top_k);
+                        float sum = 0.0f;
+                        for (int32_t k = 0; k < top_k; ++k) {
+                            probs[k] = std::exp((scores[k] - scores[predecessor]) / eff_temp);
+                            sum += probs[k];
+                        }
+                        if (1.0f / sum < params.p_min) {
                             break;
                         }
+                        for (int32_t k = 0; k < top_k; ++k) {
+                            probs[k] /= sum;
+                        }
                     }
+                    if (sample) {
+                        if (prob_top_p > 0.0f && prob_top_p < 1.0f) {
+                            sorted_idx.resize(top_k);
+                            for (int32_t k = 0; k < top_k; ++k) {
+                                sorted_idx[k] = k;
+                            }
+                            std::sort(sorted_idx.begin(), sorted_idx.end(), [&probs = this->probs](int32_t a, int32_t b) { return probs[a] > probs[b]; });
+                            float acc_p = 0.0f;
+                            bool cut = false;
+                            for (const int32_t k : sorted_idx) {
+                                if (cut) {
+                                    probs[k] = 0.0f;
+                                } else {
+                                    acc_p += probs[k];
+                                    if (acc_p >= prob_top_p) {
+                                        cut = true;
+                                    }
+                                }
+                            }
+                            if (acc_p > 0.0f) {
+                                for (int32_t k = 0; k < top_k; ++k) {
+                                    probs[k] /= acc_p;
+                                }
+                            }
+                        }
 
-                    auto & q = dp.result_q->emplace_back();
-                    q.reserve(top_k);
-                    for (int32_t k = 0; k < top_k; ++k) {
-                        q.push_back({ (llama_token) row[k], scores[k], probs[k] });
+                        // ggml_top_k leaves candidates unordered, so walk them by token id to keep a seed's draft stable
+                        sorted_idx.resize(top_k);
+                        for (int32_t k = 0; k < top_k; ++k) {
+                            sorted_idx[k] = k;
+                        }
+                        std::sort(sorted_idx.begin(), sorted_idx.end(), [row](int32_t a, int32_t b) { return row[a] < row[b]; });
+
+                        // a round-off overshoot keeps the argmax, which has q > 0
+                        double u = std::uniform_real_distribution<double>(0.0, 1.0)(dflash2_rng[seq_id]);
+                        for (const int32_t k : sorted_idx) {
+                            if (probs[k] <= 0.0f) {
+                                continue;
+                            }
+                            u -= probs[k];
+                            if (u < 0.0) {
+                                predecessor = k;
+                                break;
+                            }
+                        }
+
+                        auto & q = dp.result_q->emplace_back();
+                        q.reserve(top_k);
+                        for (int32_t k = 0; k < top_k; ++k) {
+                            q.push_back({ (llama_token) row[k], scores[k], probs[k] });
+                        }
                     }
+                    result.push_back((llama_token) row[predecessor]);
                 }
-                result.push_back((llama_token) row[predecessor]);
             }
 
             if (result.size() < (size_t) params.n_min) {
@@ -3243,8 +3354,8 @@ common_params common_base_params_to_speculative(const common_params & params) {
         }
     }
 
-    result.cache_type_k  = params_spec.cache_type_k;
-    result.cache_type_v  = params_spec.cache_type_v;
+    result.cache_type_k     = params_spec.cache_type_k;
+    result.cache_type_v     = params_spec.cache_type_v;
     result.n_outputs_max = params.n_parallel;
     result.n_outputs_max_per_seq = 1;
 
