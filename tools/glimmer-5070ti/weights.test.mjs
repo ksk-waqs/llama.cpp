@@ -4,7 +4,7 @@ import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { mkdtemp, mkdir, writeFile, readFile, rm } from 'node:fs/promises';
-import { resolveOptionalCvec, resolveWeight, uncensored } from './weights.mjs';
+import { refusalVector, resolveOptionalCvec, resolveWeight, uncensored, visionProjector } from './weights.mjs';
 
 const body = Buffer.from('GGUFtest');
 const cacheName = 'models--unsloth--Muse-Glimmer-1.5-30B-GGUF';
@@ -151,6 +151,22 @@ test('custom repo and revision resolve uncensored adapter independently of base 
   assert.equal(requestedUrl, 'https://huggingface.co/' + uncensored.repo + '/resolve/' + uncensored.revision + '/uncensored-test.gguf');
   assert.equal(resolved, join(env.GLIMMER_WEIGHTS, 'uncensored-test.gguf'));
   assert.equal(await resolveWeight(custom, env, noNetwork), resolved);
+
+  const refusalCustom = {
+    ...refusalVector,
+    filename: 'refusal-test.gguf',
+    bytes: body.length,
+    sha256: spec.sha256,
+  };
+  let refusalUrl = '';
+  const resolvedRefusal = await resolveWeight(refusalCustom, env, async (url, part) => {
+    refusalUrl = url;
+    await put(part, body);
+  });
+  assert.equal(refusalUrl, 'https://huggingface.co/' + refusalVector.repo + '/resolve/' + refusalVector.revision + '/refusal-test.gguf');
+  assert.equal(resolvedRefusal, join(env.GLIMMER_WEIGHTS, 'refusal-test.gguf'));
+  assert.equal(visionProjector.filename, 'mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf');
+  assert.equal(visionProjector.bytes, 2_055_298_080);
 });
 
 test('GLIMMER_OFFLINE=1 blocks network downloads and still resolves local verified weights', async t => {

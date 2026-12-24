@@ -1,5 +1,7 @@
 #include "common-arch.cuh"
 #include "common-context.cuh"
+#include "common-launch.cuh"
+#include "common-reduce.cuh"
 #include "fusion.cuh"
 #include "graph.cuh"
 #include "binbcast.cuh"
@@ -25,6 +27,76 @@
 #include <cstring>
 #include <initializer_list>
 #include <unordered_map>
+
+static __global__ void ablate_f32_kernel(
+        const float * xp,
+        const float * __restrict__ up,
+        float       * dp,
+        const int nc,
+        const float sgn) {
+    const int row = blockIdx.x;
+    const int tid = threadIdx.x;
+    const float * xr = xp + (size_t) row * nc;
+    float       * dr = dp + (size_t) row * nc;
+    const bool aligned4 = (((uintptr_t) xr | (uintptr_t) up | (uintptr_t) dr) & 15u) == 0u && (nc & 3) == 0;
+    ggml_cuda_pdl_sync();
+
+    float sum = 0.0f;
+    if (aligned4) {
+        const float4 * x4 = reinterpret_cast<const float4 *>(xr);
+        const float4 * u4 = reinterpret_cast<const float4 *>(up);
+        const int n4 = nc >> 2;
+        for (int j = tid; j < n4; j += 256) {
+            const float4 xv = x4[j];
+            const float4 uv = u4[j];
+            sum = fmaf(xv.x, uv.x, sum);
+            sum = fmaf(xv.y, uv.y, sum);
+            sum = fmaf(xv.z, uv.z, sum);
+            sum = fmaf(xv.w, uv.w, sum);
+        }
+    } else {
+        for (int j = tid; j < nc; j += 256) {
+            sum = fmaf(xr[j], up[j], sum);
+        }
+    }
+
+    sum = warp_reduce_sum(sum);
+    __shared__ float warp_sums[8];
+    if ((tid & 31) == 0) {
+        warp_sums[tid >> 5] = sum;
+    }
+    __syncthreads();
+    sum = tid < 8 ? warp_sums[tid] : 0.0f;
+    if (tid < 32) {
+        sum = warp_reduce_sum(sum);
+        if (tid == 0) {
+            warp_sums[0] = sum * sgn;
+        }
+    }
+    __syncthreads();
+    const float coeff = warp_sums[0];
+    ggml_cuda_pdl_lc();
+
+    if (aligned4) {
+        const float4 * x4 = reinterpret_cast<const float4 *>(xr);
+        const float4 * u4 = reinterpret_cast<const float4 *>(up);
+        float4       * d4 = reinterpret_cast<float4 *>(dr);
+        const int n4 = nc >> 2;
+        for (int j = tid; j < n4; j += 256) {
+            const float4 xv = x4[j];
+            const float4 uv = u4[j];
+            d4[j] = make_float4(
+                fmaf(coeff, uv.x, xv.x),
+                fmaf(coeff, uv.y, xv.y),
+                fmaf(coeff, uv.z, xv.z),
+                fmaf(coeff, uv.w, xv.w));
+        }
+    } else {
+        for (int j = tid; j < nc; j += 256) {
+            dr[j] = fmaf(coeff, up[j], xr[j]);
+        }
+    }
+}
 
 // the weight scale forms that the fused gate/up/GLU kernels apply: per-tensor or per-expert, NVFP4 (mmvq/mmq) or F8 (mmvf)
 static bool ggml_cuda_mm_weight_scale_fusable(const ggml_tensor * mm) {
@@ -2590,6 +2662,39 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         return 2;
     }
 
+    // Слитая проекционная абляция направления отказа: dot = mul_mat(u, x); dot_t = reshape(dot); proj = out_prod(u, dot_t); dst = sub/add(x, proj)
+    if (i + 3 < cgraph->n_nodes && node->op == GGML_OP_MUL_MAT) {
+        const ggml_tensor * dot   = node;
+        const ggml_tensor * dot_t = cgraph->nodes[i + 1];
+        const ggml_tensor * proj  = cgraph->nodes[i + 2];
+        const ggml_tensor * dst   = cgraph->nodes[i + 3];
+        if (dot_t->op == GGML_OP_RESHAPE && proj->op == GGML_OP_OUT_PROD &&
+                (dst->op == GGML_OP_SUB || dst->op == GGML_OP_ADD)) {
+            const ggml_tensor * u = dot->src[0];
+            const ggml_tensor * x = dot->src[1];
+            const ggml_op ablate_ops[4] = { GGML_OP_MUL_MAT, GGML_OP_RESHAPE, GGML_OP_OUT_PROD, dst->op };
+            const int out_idx = i + 3;
+            if (u && x && dot->src[2] == nullptr && dot->src[3] == nullptr &&
+                    dot_t->src[0] == dot && proj->src[0] == u && proj->src[1] == dot_t &&
+                    dst->src[0] == x && dst->src[1] == proj &&
+                    u->type == GGML_TYPE_F32 && x->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
+                    u->ne[1] == 1 && u->ne[2] == 1 && u->ne[3] == 1 &&
+                    x->ne[0] == u->ne[0] && x->ne[2] == 1 && x->ne[3] == 1 &&
+                    ggml_is_contiguous(u) && ggml_is_contiguous(x) && ggml_is_contiguous(dst) &&
+                    ggml_can_fuse_subgraph(cgraph, i, 4, ablate_ops, &out_idx, 1) &&
+                    ggml_cuda_check_fusion_memory_ranges(cgraph, i, 4, &out_idx, 1, x)) {
+                const int ncols = (int) x->ne[0];
+                const int nrows = (int) x->ne[1];
+                if (ncols > 0 && nrows > 0) {
+                    const float sign = dst->op == GGML_OP_SUB ? -1.0f : 1.0f;
+                    const ggml_cuda_kernel_launch_params lp = ggml_cuda_kernel_launch_params(nrows, 256, 0, cuda_ctx->stream());
+                    ggml_cuda_kernel_launch(ablate_f32_kernel, lp, (const float *) x->data, (const float *) u->data, (float *) dst->data, ncols, sign);
+                }
+                return 3;
+            }
+        }
+    }
+
     return 0;
 }
 
@@ -2608,6 +2713,21 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
     };
 
     ggml_cuda_set_device(cuda_ctx->device);
+    for (int i = 0; i + 3 < cgraph->n_nodes; ++i) {
+        if (cgraph->nodes[i]->op == GGML_OP_MUL_MAT &&
+                cgraph->nodes[i + 1]->op == GGML_OP_RESHAPE &&
+                cgraph->nodes[i + 2]->op == GGML_OP_OUT_PROD &&
+                (cgraph->nodes[i + 3]->op == GGML_OP_SUB || cgraph->nodes[i + 3]->op == GGML_OP_ADD) &&
+                cgraph->nodes[i + 1]->src[0] == cgraph->nodes[i] &&
+                cgraph->nodes[i + 2]->src[0] == cgraph->nodes[i]->src[0] &&
+                cgraph->nodes[i + 2]->src[1] == cgraph->nodes[i + 1] &&
+                cgraph->nodes[i + 3]->src[0] == cgraph->nodes[i]->src[1] &&
+                cgraph->nodes[i + 3]->src[1] == cgraph->nodes[i + 2]) {
+            params->add_alloc_dep(params->user_data, cgraph->nodes[i]->src[0], cgraph->nodes[i + 3]);
+            params->add_alloc_dep(params->user_data, cgraph->nodes[i]->src[1], cgraph->nodes[i + 3]);
+            i += 3;
+        }
+    }
     for (int i = 0; i < cgraph->n_nodes; ++i) {
         ggml_cuda_gather_ssm_conv_state(cgraph, i, params);
         ggml_cuda_gather_gdn_prologue(cgraph, i, params);

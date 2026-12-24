@@ -676,7 +676,7 @@ export async function runServer(name, context, job) {
         memory.freeAfterLoadMiB = device().gpu.initialFreeMiB;
         await save(file + '.placement.json', { name, props, memory });
         console.log('Placement:', memory);
-        if (context.weights?.lora) await setLoadedEdition('standard', alias);
+        if (context.weights?.refusal || context.weights?.lora) await setLoadedEdition('standard', alias);
         context.onStage?.('warming', { name });
         // Прогрев загрузчика не охватывает DFlash-2 и очередь передачи весов.
         const result = job ? await job(alias, { file, memory, pid: child.pid })
@@ -772,6 +772,7 @@ function slotMeta(name, weights) {
         name,
         context: p.context,
         kv: p.kv,
+        swaKv: p.dflashFast ? 'f16' : p.kv,
         model: (p.gsq && weights.gsq) || (p.lungo && weights.lungo) || (p.hybrid && weights.espresso) || weights.model || '',
         cvec: weights.cvec || '',
     };

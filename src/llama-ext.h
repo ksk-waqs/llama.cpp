@@ -238,3 +238,19 @@ LLAMA_API uint32_t llama_model_n_tokens_delay(const struct llama_model * model);
 
 // each sequence is paired with an unconditional one at n_seq_max / 2 + seq_id, in a unified KV cache
 LLAMA_API bool llama_model_classifier_free_guidance(const struct llama_model * model);
+
+// Проекционное вычитание направления отказа: h <- h - scale * (h . v_l) * v_l на слоях [il_start, il_end] (v_l нормирован).
+LLAMA_API int32_t llama_set_adapter_cvec_ablate(
+        struct llama_context * ctx,
+                 const float * data,
+                      size_t   len,
+                     int32_t   n_embd,
+                     int32_t   il_start,
+                     int32_t   il_end,
+                       float   scale);
+
+LLAMA_API int32_t llama_set_adapter_cvec_ablate_scale(
+        struct llama_context * ctx,
+                       float   scale);
+
+LLAMA_API float llama_get_adapter_cvec_ablate_scale(const struct llama_context * ctx);

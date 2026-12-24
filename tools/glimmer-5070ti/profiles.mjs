@@ -109,7 +109,7 @@ export function basaltConfig(name, weights, { host = '127.0.0.1', port = 9931, o
     }, null, 2) + '\n';
 }
 
-export const editions = Object.freeze({ standard: 0.0, uncensored: 1.1 });
+export const editions = Object.freeze({ standard: 0.0, uncensored: 1.0 });
 
 export function editionName(value) {
     if (typeof value !== 'string') throw Error('Unknown edition ' + value);
@@ -162,6 +162,7 @@ export function profileEnv(name, env) {
         ...(p.prefetch && { LLAMA_GLIMMER_PREFETCH: '1' }),
         ...(p.mapped && { LLAMA_GLIMMER_MAP_FFN: '1' }),
         ...(p.dflashFast && {
+            LLAMA_ISWA_F16_SWA: '1',
             LLAMA_DFLASH_SWA_BOUND: '1',
             LLAMA_DFLASH_SWA_SKIP_PREFILL: '1',
             LLAMA_DFLASH_DEFER_INJECT: '1',
@@ -204,7 +205,8 @@ export function preset(name, weights, additionalMiB = 0) {
         'spec-draft-type-k': 'q8_0', 'spec-draft-type-v': 'q8_0',
         'spec-draft-n-ubatch': p.draftMicro ?? 64, 'spec-draft-n-max': p.draft, 'spec-draft-sampling': p.sampler,
     });
-    if (weights?.lora) options.lora = iniPath(weights.lora);
+    if (weights?.refusal) options['refusal-vector'] = iniPath(weights.refusal);
+    else if (weights?.lora) options.lora = iniPath(weights.lora);
     if (weights?.cvec) options['control-vector'] = iniPath(weights.cvec);
     if (weights?.slotCache && !p.studio) options['slot-save-path'] = iniPath(weights.slotCache);
     if (p.lazy) options['lazy-mode'] = 'on';

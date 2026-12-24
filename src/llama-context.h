@@ -154,6 +154,17 @@ struct llama_context {
                 int32_t   il_start,
                 int32_t   il_end);
 
+    bool set_adapter_cvec_ablate(
+            const float * data,
+                 size_t   len,
+                int32_t   n_embd,
+                int32_t   il_start,
+                int32_t   il_end,
+                  float   scale);
+
+    bool  set_adapter_cvec_ablate_scale(float scale);
+    float get_adapter_cvec_ablate_scale() const;
+
     // process a single ubatch with a specific graph type
     // if memory_context is provided, it will be applied first to the context's memory
     // ret contains the status of the graph computation
@@ -300,7 +311,7 @@ public:
     bool set_sampler(llama_seq_id seq_id, llama_sampler * sampler);
 
 private:
-    llm_graph_result * get_gf_res_prev();
+    llm_graph_result * get_gf_res_prev(const llama_ubatch & ubatch);
 
     llm_graph_params graph_params(
                         llm_graph_result * res,
@@ -491,8 +502,8 @@ private:
     std::vector<ggml_backend_buffer_type_t> backend_buft;
     std::vector<size_t>                     backend_buf_exp_size; // expected buffer sizes
 
-    // Separate arenas give batches with and without outputs distinct CUDA graph cache keys.
-    std::array<llm_graph_result_ptr, 2> gf_res_prev;
+    // Четыре арены разделяют ключи CUDA Graph для токенных и эмбеддинговых батчей с выходами и без них.
+    std::array<llm_graph_result_ptr, 4> gf_res_prev;
     llm_graph_result_ptr gf_res_reserve;
 
     llm_graph_result * gf_res_prev_active = nullptr;

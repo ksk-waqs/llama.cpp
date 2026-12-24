@@ -3720,6 +3720,17 @@ private:
                             alora_invocation_tokens,
                         });
                     }
+                    if (!params_base.refusal_vector_path.empty()) {
+                        common_adapter_lora_info ablate_info;
+                        ablate_info.path      = params_base.refusal_vector_path;
+                        ablate_info.scale     = llama_get_adapter_cvec_ablate_scale(ctx_tgt);
+                        ablate_info.task_name = "refusal_ablation";
+                        res->loras.push_back(server_task_result_get_lora::lora{
+                            ablate_info,
+                            "",
+                            {},
+                        });
+                    }
                     queue_results.send(std::move(res));
                 } break;
             case SERVER_TASK_TYPE_SET_LORA:
@@ -3731,6 +3742,14 @@ private:
                     }
                     // TODO @ngxson : make lora_adapters a dedicated member of server_context
                     params_base.lora_adapters = new_loras;
+                    if (!params_base.refusal_vector_path.empty()) {
+                        const int ablate_id = (int) params_base.lora_adapters.size();
+                        const auto it = task.set_lora.find(ablate_id);
+                        const float new_scale = (it != task.set_lora.end()) ? it->second : 0.0f;
+                        params_base.refusal_vector_scale = new_scale;
+                        llama_set_adapter_cvec_ablate_scale(ctx_tgt, new_scale);
+                        SRV_INF("set refusal directional ablation scale=%f\n", new_scale);
+                    }
                     auto res = std::make_unique<server_task_result_apply_lora>();
                     res->id = task.id;
                     queue_results.send(std::move(res));

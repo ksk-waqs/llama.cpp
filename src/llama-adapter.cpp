@@ -7,6 +7,7 @@
 #include <map>
 #include <cassert>
 #include <cerrno>
+#include <cmath>
 #include <cstring>
 #include <sstream>
 #include <stdexcept>
@@ -21,7 +22,31 @@ ggml_tensor * llama_adapter_cvec::tensor_for(int il) const {
     return tensors[il];
 }
 
+ggml_tensor * llama_adapter_cvec::ablate_tensor_for(int il) const {
+    if (ablate_scale == 0.0f || il < 0 || il < ablate_start || il > ablate_end || (size_t) il >= ablate_tensors.size()) {
+        return nullptr;
+    }
+
+    return ablate_tensors[il];
+}
+
 ggml_tensor * llama_adapter_cvec::apply_to(ggml_context * ctx, ggml_tensor * cur, int  il) const {
+    ggml_tensor * u_dir = ablate_tensor_for(il);
+    if (u_dir != nullptr) {
+        const int64_t n_rows = ggml_nrows(cur);
+        if (n_rows > 0) {
+            const bool is_2d = cur->ne[2] == 1 && cur->ne[3] == 1;
+            ggml_tensor * cur_2d = is_2d ? cur : ggml_reshape_2d(ctx, cur, cur->ne[0], n_rows);
+            ggml_tensor * dot    = ggml_mul_mat(ctx, u_dir, cur_2d);
+            ggml_tensor * dot_t  = ggml_reshape_2d(ctx, dot, n_rows, 1);
+            ggml_tensor * proj   = ggml_out_prod(ctx, u_dir, dot_t);
+            ggml_tensor * out_2d = ablate_scale >= 0.0f
+                ? ggml_sub(ctx, cur_2d, proj)
+                : ggml_add(ctx, cur_2d, proj);
+            cur = is_2d ? out_2d : ggml_reshape(ctx, out_2d, cur);
+        }
+    }
+
     ggml_tensor * layer_dir = tensor_for(il);
     if (layer_dir != nullptr) {
         cur = ggml_add(ctx, cur, layer_dir);
@@ -132,6 +157,154 @@ bool llama_adapter_cvec::apply(
         }
     }
 
+    return true;
+}
+
+bool llama_adapter_cvec::init_ablate(const llama_model & model) {
+    const auto & hparams = model.hparams;
+
+    GGML_ASSERT(ablate_tensors.empty());
+    GGML_ASSERT(ablate_ctxs.empty());
+    GGML_ASSERT(ablate_bufs.empty());
+
+    std::map<ggml_backend_buffer_type_t, ggml_context *> ctx_map;
+    auto ctx_for_buft = [&](ggml_backend_buffer_type_t buft) -> ggml_context * {
+        auto it = ctx_map.find(buft);
+        if (it == ctx_map.end()) {
+            ggml_init_params params = {
+                /*.mem_size   =*/ hparams.n_layer()*ggml_tensor_overhead(),
+                /*.mem_buffer =*/ NULL,
+                /*.no_alloc   =*/ true,
+            };
+
+            ggml_context * ctx = ggml_init(params);
+            if (!ctx) {
+                return nullptr;
+            }
+
+            ctx_map[buft] = ctx;
+            ablate_ctxs.emplace_back(ctx);
+
+            return ctx;
+        }
+
+        return it->second;
+    };
+
+    ablate_tensors.reserve(hparams.n_layer());
+    ablate_tensors.push_back(nullptr); // слой 0 не используется
+    for (size_t il = 1; il < hparams.n_layer(); il++) {
+        ggml_backend_buffer_type_t buft = model.select_buft(il);
+        ggml_context * ctx = ctx_for_buft(buft);
+        if (!ctx) {
+            LLAMA_LOG_ERROR("%s: failed to allocate context for refusal ablation vector\n", __func__);
+            return false;
+        }
+        ggml_tensor * tensor = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hparams.n_embd, 1);
+        ablate_tensors.push_back(tensor);
+    }
+
+    ablate_bufs.reserve(ctx_map.size());
+    for (auto it : ctx_map) {
+        ggml_backend_buffer_type_t buft = it.first;
+        ggml_context * ctx = it.second;
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft);
+        if (!buf) {
+            LLAMA_LOG_ERROR("%s: failed to allocate buffer for refusal ablation vector\n", __func__);
+            return false;
+        }
+        ggml_backend_buffer_clear(buf, 0);
+        ablate_bufs.emplace_back(buf);
+    }
+
+    return true;
+}
+
+void llama_adapter_cvec::upload_ablate_scaled() {
+    if (ablate_tensors.empty() || ablate_n_embd <= 0 || ablate_scale == 0.0f) {
+        return;
+    }
+
+    const float mult = std::sqrt(std::fabs(ablate_scale));
+    ablate_scratch.resize((size_t) ablate_n_embd);
+
+    for (size_t il = 1; il < ablate_tensors.size(); il++) {
+        if (!ablate_tensors[il]) {
+            continue;
+        }
+        const size_t off = (size_t) ablate_n_embd * (il - 1);
+        if (off + (size_t) ablate_n_embd <= ablate_unit.size()) {
+            const float * src = ablate_unit.data() + off;
+            for (int32_t j = 0; j < ablate_n_embd; ++j) {
+                ablate_scratch[j] = src[j] * mult;
+            }
+            ggml_backend_tensor_set(ablate_tensors[il], ablate_scratch.data(), 0, (size_t) ablate_n_embd * sizeof(float));
+        }
+    }
+}
+
+bool llama_adapter_cvec::apply_ablate(
+        const llama_model & model,
+        const float * data,
+        size_t len,
+        int32_t n_embd,
+        int32_t il_start,
+        int32_t il_end,
+        float scale) {
+    const auto & hparams = model.hparams;
+
+    if (data == nullptr) {
+        ablate_start = -1;
+        ablate_end   = -1;
+        ablate_scale = 0.0f;
+        return true;
+    }
+
+    if (n_embd != (int) hparams.n_embd || n_embd <= 0) {
+        LLAMA_LOG_ERROR("%s: refusal vector n_embd (%d) does not match model (%u)\n", __func__, n_embd, hparams.n_embd);
+        return false;
+    }
+
+    if (ablate_tensors.empty()) {
+        if (!init_ablate(model)) {
+            return false;
+        }
+    }
+
+    const size_t n_dirs = hparams.n_layer() > 1 ? (size_t) (hparams.n_layer() - 1) : 0;
+    ablate_n_embd = n_embd;
+    ablate_unit.assign(n_dirs * (size_t) n_embd, 0.0f);
+
+    for (size_t d = 0; d < n_dirs; ++d) {
+        const size_t off = d * (size_t) n_embd;
+        if (off + (size_t) n_embd > len) {
+            break;
+        }
+        double norm2 = 0.0;
+        for (int32_t j = 0; j < n_embd; ++j) {
+            const double v = data[off + j];
+            norm2 += v * v;
+        }
+        const float inv = norm2 > 1e-24 ? (float) (1.0 / std::sqrt(norm2)) : 0.0f;
+        for (int32_t j = 0; j < n_embd; ++j) {
+            ablate_unit[off + j] = data[off + j] * inv;
+        }
+    }
+
+    ablate_start = il_start;
+    ablate_end   = il_end;
+    ablate_scale = scale;
+
+    upload_ablate_scaled();
+    return true;
+}
+
+bool llama_adapter_cvec::set_ablate_scale(float scale) {
+    if (ablate_tensors.empty() || ablate_unit.empty()) {
+        return false;
+    }
+    ablate_scale = scale;
+    upload_ablate_scaled();
     return true;
 }
 

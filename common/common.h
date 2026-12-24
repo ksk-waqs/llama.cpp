@@ -568,6 +568,8 @@ struct common_params {
     std::vector<common_adapter_lora_info> lora_adapters; // lora adapter path with user defined scale
 
     std::vector<common_control_vector_load_info> control_vectors; // control vector with user defined scale
+    std::string refusal_vector_path  = "";   // путь к GGUF с послойными векторами отказа (переключается на лету)
+    float       refusal_vector_scale = 0.0f; // начальный масштаб проекционного вычитания отказа
 
     int32_t verbosity                  = 3;  // LOG_LEVEL_INFO
     int32_t control_vector_layer_start = -1; // layer range for control vector

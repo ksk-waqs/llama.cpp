@@ -16,6 +16,7 @@
 
 struct llama_adapter_cvec {
     ggml_tensor * tensor_for(int il) const;
+    ggml_tensor * ablate_tensor_for(int il) const;
 
     ggml_tensor * apply_to(ggml_context * ctx, ggml_tensor * cur, int  il) const;
 
@@ -27,16 +28,45 @@ struct llama_adapter_cvec {
             int32_t il_start,
             int32_t il_end);
 
+    bool apply_ablate(
+            const llama_model & model,
+            const float * data,
+            size_t len,
+            int32_t n_embd,
+            int32_t il_start,
+            int32_t il_end,
+            float scale);
+
+    bool set_ablate_scale(float scale);
+    float get_ablate_scale() const { return ablate_scale; }
+
+    uint32_t get_n_nodes() const {
+        return ablate_tensors.empty() ? 0u : (uint32_t) ablate_tensors.size() * 6u;
+    }
+
 private:
     bool init(const llama_model & model);
+    bool init_ablate(const llama_model & model);
+    void upload_ablate_scaled();
 
     int32_t layer_start = -1;
     int32_t layer_end   = -1;
+
+    int32_t ablate_start  = -1;
+    int32_t ablate_end    = -1;
+    int32_t ablate_n_embd = 0;
+    float   ablate_scale  = 0.0f;
 
     std::vector<ggml_context_ptr> ctxs;
     std::vector<ggml_backend_buffer_ptr> bufs;
 
     std::vector<ggml_tensor *> tensors; // per layer
+
+    std::vector<float> ablate_unit;     // нормированные послойные направления отказа (il = 1..n_layer-1)
+    std::vector<float> ablate_scratch;  // временный буфер на хосте для sqrt(|scale|) * unit
+    std::vector<ggml_context_ptr> ablate_ctxs;
+    std::vector<ggml_backend_buffer_ptr> ablate_bufs;
+    std::vector<ggml_tensor *> ablate_tensors; // [n_embd, 1] на каждый слой
 };
 
 using llama_adapter_cvec_ptr = std::shared_ptr<llama_adapter_cvec>;

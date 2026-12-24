@@ -2138,6 +2138,40 @@ bool llama_context::set_adapter_cvec(
     return res;
 }
 
+bool llama_context::set_adapter_cvec_ablate(
+            const float * data,
+                 size_t   len,
+                int32_t   n_embd,
+                int32_t   il_start,
+                int32_t   il_end,
+                  float   scale) {
+    LLAMA_LOG_DEBUG("%s: il_start = %d, il_end = %d, scale = %f\n", __func__, il_start, il_end, scale);
+
+    bool res = cvec->apply_ablate(model, data, len, n_embd, il_start, il_end, scale);
+
+    sched_need_reserve = true;
+
+    return res;
+}
+
+bool llama_context::set_adapter_cvec_ablate_scale(float scale) {
+    const float prev = cvec->get_ablate_scale();
+    if (prev == scale) {
+        return true;
+    }
+
+    const bool res = cvec->set_ablate_scale(scale);
+    if ((prev == 0.0f) != (scale == 0.0f) || (prev < 0.0f) != (scale < 0.0f)) {
+        sched_need_reserve = true;
+    }
+
+    return res;
+}
+
+float llama_context::get_adapter_cvec_ablate_scale() const {
+    return cvec->get_ablate_scale();
+}
+
 llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
     if (mctx && !mctx->apply()) {
         LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
@@ -2145,7 +2179,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         return nullptr;
     }
 
-    auto * res = get_gf_res_prev();
+    auto * res = get_gf_res_prev(ubatch);
     auto * gf  = res->get_gf();
 
     // the new graph parameters
@@ -3287,6 +3321,9 @@ uint32_t llama_context::graph_max_nodes() const {
     for (const auto & lora : model.loras) {
         res += lora->get_n_nodes();
     }
+    if (cvec) {
+        res += cvec->get_n_nodes();
+    }
 
     // the MoE cache adds a lookup to each MoE layer, and a second expert path with a CPU share (up to ~16 tensors per layer),
     // which the per-tensor estimates above do not cover for models with few tensors per layer
@@ -3317,8 +3354,9 @@ llm_graph_result * llama_context::get_gf_res_reserve() const {
     return static_cast<llm_graph_result *>(gf_res_reserve.get());
 }
 
-llm_graph_result * llama_context::get_gf_res_prev() {
-    return gf_res_prev[n_outputs > 0].get();
+llm_graph_result * llama_context::get_gf_res_prev(const llama_ubatch & ubatch) {
+    const size_t idx = (n_outputs > 0 ? 2u : 0u) + ((ubatch.embd || ubatch.embd_row) ? 1u : 0u);
+    return gf_res_prev[idx].get();
 }
 
 // pack sampler outputs into as few sequences as possible before using sequences without samplers
@@ -4799,7 +4837,7 @@ void llama_context::opt_epoch_iter(
                 break;
             }
 
-            auto * res = get_gf_res_prev();
+            auto * res = get_gf_res_prev(ubatch);
 
             const auto gparams = graph_params(res, ubatch, mctx.get(), ctx_type_to_graph_type(cparams.ctx_type));
 
@@ -5370,6 +5408,35 @@ int32_t llama_set_adapter_cvec(
     bool res = ctx->set_adapter_cvec(data, len, n_embd, il_start, il_end);
 
     return res ? 0 : -1;
+}
+
+int32_t llama_set_adapter_cvec_ablate(
+        llama_context * ctx,
+          const float * data,
+               size_t   len,
+              int32_t   n_embd,
+              int32_t   il_start,
+              int32_t   il_end,
+                float   scale) {
+    if (!ctx) {
+        return -1;
+    }
+    bool res = ctx->set_adapter_cvec_ablate(data, len, n_embd, il_start, il_end, scale);
+
+    return res ? 0 : -1;
+}
+
+int32_t llama_set_adapter_cvec_ablate_scale(
+        llama_context * ctx,
+                float   scale) {
+    if (!ctx) {
+        return -1;
+    }
+    return ctx->set_adapter_cvec_ablate_scale(scale) ? 0 : -1;
+}
+
+float llama_get_adapter_cvec_ablate_scale(const llama_context * ctx) {
+    return ctx ? ctx->get_adapter_cvec_ablate_scale() : 0.0f;
 }
 
 //

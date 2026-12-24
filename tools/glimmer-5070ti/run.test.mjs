@@ -451,6 +451,10 @@ test('edition persistence, preset LoRA standby option and live worker scale swit
     assert.ok(isEdition('standard') && isEdition('UNCENSORED') && !isEdition('other'));
     assert.throws(() => editionName('other'), /Unknown edition/);
 
+    const iniWithRefusal = preset('gsq', { ...paths, gsq: 'C:\\Models\\GSQ.gguf', refusal: 'C:\\Models\\refusal-direction.gguf' });
+    assert.ok(iniWithRefusal.split('\n').includes('refusal-vector = C:/Models/refusal-direction.gguf'));
+    assert.ok(!iniWithRefusal.includes('lora ='));
+
     const iniWithLora = preset('prefetch', { ...paths, lora: 'C:\\Models\\uncensored.gguf' });
     assert.ok(iniWithLora.split('\n').includes('lora = C:/Models/uncensored.gguf'));
 
@@ -467,7 +471,7 @@ test('edition persistence, preset LoRA standby option and live worker scale swit
     assert.equal((await getLoadedEdition('glimmer-df', mockGet)).edition, 'standard');
     assert.equal(await setLoadedEdition('uncensored', 'glimmer-df', mockGet, mockPost), 'uncensored');
     assert.equal(posted.length, 1);
-    assert.deepEqual(posted[0], { portNumber: 58123, path: '/lora-adapters', body: [{ id: 0, scale: 1.1 }] });
+    assert.deepEqual(posted[0], { portNumber: 58123, path: '/lora-adapters', body: [{ id: 0, scale: 1.0 }] });
     assert.equal(await setLoadedEdition('uncensored', 'glimmer-df', mockGet, mockPost), 'uncensored');
     assert.equal(posted.length, 1);
     assert.equal(await setLoadedEdition('standard', 'glimmer-df', mockGet, mockPost), 'standard');
@@ -478,6 +482,8 @@ test('espresso profile targets hybrid GGUF, enables lossless DFlash-2 speedups a
     const env = profileEnv('espresso', serverEnv('GPU-abc', { Path: 'win' }));
     assert.equal(env.LLAMA_GLIMMER_FIT_FFN, '1');
     assert.equal(env.LLAMA_GLIMMER_PREFETCH, '1');
+    assert.equal(env.LLAMA_ISWA_F16_SWA, '1');
+    assert.equal(profileEnv('prefetch', serverEnv('GPU-abc', { Path: 'win' })).LLAMA_ISWA_F16_SWA, undefined);
     assert.equal(env.LLAMA_DFLASH_SWA_BOUND, '1');
     assert.equal(env.LLAMA_DFLASH_SWA_SKIP_PREFILL, '1');
     assert.equal(env.LLAMA_DFLASH_DEFER_INJECT, '1');
@@ -587,13 +593,15 @@ test('GSQ-RCO 128K and 256K profiles, IQ3_XXS ftype validation and 128K ready ch
         ...paths,
         gsq: 'C:\\Models\\GSQ-RCO-IQ3_XXS.gguf',
         leanDraft: 'C:\\Models\\dflash-Lean.gguf',
-        mmproj: 'C:\\Models\\mmproj-Q4_K_M.gguf',
+        mmproj: 'C:\\Models\\mmproj-Q8_0.gguf',
+        refusal: 'C:\\Models\\refusal-direction.gguf',
     };
     const ini128 = preset('gsq', gsqWeights);
     for (const line of [
         'model = C:/Models/GSQ-RCO-IQ3_XXS.gguf',
         'spec-draft-model = C:/Models/dflash-Lean.gguf',
-        'mmproj = C:/Models/mmproj-Q4_K_M.gguf',
+        'mmproj = C:/Models/mmproj-Q8_0.gguf',
+        'refusal-vector = C:/Models/refusal-direction.gguf',
         'ctx-size = 131072',
         'cache-type-k = q4_0',
         'cache-type-v = q4_0',

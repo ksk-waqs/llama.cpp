@@ -1945,6 +1945,26 @@ common_init_result_ptr common_init_from_params(common_params & params, bool mode
         }
     }
 
+    if (!params.refusal_vector_path.empty()) {
+        std::vector<common_control_vector_load_info> rv_list = { { 1.0f, params.refusal_vector_path } };
+        const int32_t n_layer = llama_model_n_layer(model);
+        const auto rv = common_control_vector_load(rv_list, n_layer);
+        if (rv.n_embd == -1) {
+            return res;
+        }
+        int err = llama_set_adapter_cvec_ablate(
+                lctx,
+                rv.data.data(),
+                rv.data.size(),
+                rv.n_embd,
+                1,
+                n_layer - 1,
+                params.refusal_vector_scale);
+        if (err) {
+            return res;
+        }
+    }
+
     if (llama_pooling_type(lctx) == LLAMA_POOLING_TYPE_RANK) {
         bool ok = true;
 

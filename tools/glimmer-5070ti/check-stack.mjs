@@ -6,7 +6,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { setup, syncExtension } from './agent-setup.mjs';
 import { accountPath, configure } from './pi.mjs';
-import { gsqTarget, leanDrafter, qwen4Basalt, uncensored, visionProjector } from './weights.mjs';
+import { gsqTarget, leanDrafter, qwen4Basalt, refusalVector, visionProjector } from './weights.mjs';
 
 const toolsDir = dirname(fileURLToPath(import.meta.url));
 const rootDir = resolve(toolsDir, '../../..');
@@ -61,8 +61,8 @@ const weightsDir = process.env.GLIMMER_WEIGHTS ||
 const weightSpecs = [
     ['Glimmer 128K (GSQ)', gsqTarget, true],
     ['DFlash-2 Lean', leanDrafter, true],
-    ['Vision mmproj', visionProjector, true],
-    ['Uncensored LoRA', uncensored, true],
+    ['Vision mmproj (Q8_0)', visionProjector, true],
+    ['Refusal vector', refusalVector, true],
     ['Qwen4 Unbound (Basalt)', qwen4Basalt, false],
 ];
 for (const [label, spec, required] of weightSpecs) {
@@ -70,7 +70,10 @@ for (const [label, spec, required] of weightSpecs) {
     let size = -1;
     try { size = statSync(p).size; } catch {}
     if (size === spec.bytes) {
-        report(true, 'Веса ' + label, `${(size / (1024 ** 3)).toFixed(2)} ГиБ`);
+        const formatted = size >= 100 * 1024 * 1024
+            ? `${(size / (1024 ** 3)).toFixed(2)} ГиБ`
+            : `${(size / (1024 ** 2)).toFixed(2)} МиБ`;
+        report(true, 'Веса ' + label, formatted);
     } else if (required || size >= 0) {
         report(false, 'Веса ' + label, size < 0 ? 'не найден ' + p : `размер ${size} вместо ${spec.bytes}`);
     }

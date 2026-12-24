@@ -3073,6 +3073,20 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ));
     add_opt(common_arg(
+        {"--refusal-vector"}, "FNAME",
+        "path to a GGUF refusal direction vector for runtime directional ablation (h <- h - scale*(h.v)*v)",
+        [](common_params & params, const std::string & value) {
+            params.refusal_vector_path = value;
+        }
+    ));
+    add_opt(common_arg(
+        {"--refusal-vector-scale"}, "SCALE",
+        "initial scale for --refusal-vector directional ablation (default: 0.0, 1.0 = full orthogonal projection)",
+        [](common_params & params, const std::string & value) {
+            params.refusal_vector_scale = std::stof(value);
+        }
+    ));
+    add_opt(common_arg(
         {"-a", "--alias"}, "STRING",
         "set model name aliases, comma-separated (to be used by API)",
         [](common_params & params, const std::string & value) {
