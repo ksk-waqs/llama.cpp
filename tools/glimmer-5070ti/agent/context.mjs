@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { lstatSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
+import { filterSkillsForProject } from './knowledge.mjs';
 import { repair, textOf } from './task.mjs';
 
 export function local(model) {
@@ -24,7 +25,7 @@ const rules = [
     'Отвечай на языке пользователя — живо, ясно и по делу, как опытный инженер-соавтор. Отделяй проверенные факты от предположений; если данных нет, проверь доступный источник или прямо скажи, чего не знаешь.',
     'Работай от высокоуровневой цели без пошаговой опеки: сам разведай устройство проекта, штатные проверки и логи CI, устрани первопричины (без слепых retry/sleep и гашения ошибок) и закрой весь класс запрошенных дефектов исчерпывающе, не останавливаясь на списке «подтверди, что чинить».',
     'В задачах численной оптимизации (время отклика, размер бандла, FPS, время CI) сначала сними воспроизводимый базовый замер и профиль узкого места, затем веди цикл «гипотеза → правка → замер + тесты» с откатом пустых шагов до достижения порога (навык goal-loop). Для наглядного объяснения сложных систем собирай локальный интерактивный HTML-стенд или видео (навык whiteboard).',
-    'Перед правкой кода прочти целевые исходники и тесты. Для исправления ошибки воспроизведи её, по возможности начни с падающего теста, затем исправь код, изучи актуальный вывод штатных проверок проекта и diff.',
+    'Перед правкой кода прочти целевые исходники и тесты; для быстрой разведки структуры модулей используй repo_map, а точные сигнатуры типов и зависимостей (.d.ts, NeoForge/MC, крейты Rust) сверяй через api_lookup или доступные MCP вместо угадывания по памяти. Для исправления ошибки воспроизведи её, по возможности начни с падающего теста, затем исправь код, изучи актуальный вывод штатных проверок проекта и diff. Для веб-интерфейсов и HTML-стендов при визуальных правках проверяй рендер снимком (shot-ui.mjs) и чтением PNG.',
     'Сохраняй строгость проверок и честность данных. При реальном препятствии назови причину, что уже сделано и что нужно для продолжения. В итоге кратко укажи изменения, фактические замеры/проверки и оставшиеся ограничения.',
 ].join('\n');
 
@@ -53,11 +54,11 @@ export function preserveQwenPrefix(payload, model, pinnedEffort, sessionId) {
 
 // Пользовательские настройки попадают только в запрос к локальному серверу.
 // В истории, файле сессии и запросах на сжатие их нет.
-export function instruct(payload, profile) {
+export function instruct(payload, profile, brief = '') {
     if (!Array.isArray(payload?.messages)) throw Error('Неизвестный формат запроса Pi');
     const messages = payload.messages.slice();
     const first = messages[0];
-    const content = [rules, profile].filter(Boolean).join('\n');
+    const content = [rules, profile, brief].filter(Boolean).join('\n');
     if (first?.role === 'system' && typeof first.content === 'string') {
         messages[0] = { ...first, content: first.content + '\n\n' + content };
     } else messages.unshift({ role: 'system', content });
@@ -73,8 +74,10 @@ function escape(value) {
 export function compactSkills(options, _prompt = '') {
     if (!options || !Array.isArray(options.skills) || !options.sections || typeof options.sections !== 'object' ||
         !Array.isArray(options.selectedTools)) return;
-    const skills = options.skills.filter(skill => skill && !skill.disableModelInvocation);
-    if (skills.length < 8 || options.sections.skills || options.forceSystemPrompt ||
+    const available = options.skills.filter(skill => skill && !skill.disableModelInvocation);
+    const skills = filterSkillsForProject(available, options.cwd);
+    if (!skills.length || (available.length < 8 && skills.length === available.length) ||
+        options.sections.skills || options.forceSystemPrompt ||
         !options.selectedTools.some(name => ['read', 'bash', 'powershell'].includes(name))) return;
     const groups = new Map();
     for (const { name, description, filePath } of skills) {
@@ -101,6 +104,7 @@ export function project(messages, branch, task) {
     if (!Array.isArray(messages)) return messages;
     const safeBranch = Array.isArray(branch) ? branch : [];
     const seen = new Set();
+    const seenOutputs = new Set();
     const seenImages = new Set();
     const pending = new Set(task?.requests ?? []);
     const result = [];
@@ -114,6 +118,26 @@ export function project(messages, branch, task) {
                 if (value.length >= 2048) {
                     if (seen.has(value)) message = { ...message, content: [{ type: 'text', text: 'Точный повтор чтения. Полный результат уже выше в истории.' }] };
                     else seen.add(value);
+                }
+            } else if ((message.toolName === 'bash' || message.toolName === 'powershell') &&
+                message.content.length === 1 && message.content[0].type === 'text') {
+                let value = textOf(message);
+                if (value.includes('third_party') && crashpadNoise.test(value)) {
+                    crashpadNoise.lastIndex = 0;
+                    const cleaned = value.replace(crashpadNoise, '');
+                    if (cleaned !== value) {
+                        value = cleaned;
+                        message = { ...message, content: [{ ...message.content[0], text: cleaned }] };
+                    }
+                }
+                if (value.length >= 4096) {
+                    if (seenOutputs.has(value)) {
+                        const tail = value.trim().split(/\r?\n/).slice(-3).join('\n').slice(-320);
+                        message = {
+                            ...message,
+                            content: [{ type: 'text', text: 'Точный повтор вывода команды. Полный результат уже выше в истории.' + (tail ? '\nХвост вывода:\n' + tail : '') }],
+                        };
+                    } else seenOutputs.add(value);
                 }
             } else {
                 let modified = false;

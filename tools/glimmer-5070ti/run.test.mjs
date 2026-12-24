@@ -233,7 +233,7 @@ test('ускоренный профиль не меняет остальные �
     }
     const ini = preset('prefetch', paths);
     for (const key of ['lazy-mode = on', 'load-mode = none', 'fit = on', 'ubatch-size = 512', 'spec-draft-n-ubatch = 128',
-        'spec-draft-n-max = 7', 'spec-draft-sampling = probabilistic', 'reasoning-effort = high', 'min-p = 0.0',
+        'spec-draft-n-max = 7', 'spec-draft-sampling = probabilistic', 'reasoning-effort = high', 'min-p = 0.05',
         'cache-type-k = q8_0', 'cache-type-v = q8_0', 'spec-draft-type-k = q8_0', 'spec-draft-type-v = q8_0']) {
         assert.ok(ini.split('\n').includes(key), key);
     }
@@ -286,7 +286,7 @@ test('all candidates use their target context, GGUF and sampling; only baseline 
         const ini = preset(name, paths);
         for (const v of ['model = C:/Test Models/NVFP4.gguf', `ctx-size = ${p.context}`,'parallel = 1',
             name === 'studio' ? 'fit = off' : 'fit = on',
-            'temp = 1.0','top-p = 0.95','top-k = 64','min-p = 0.0','flash-attn = on','jinja = true',
+            'temp = 0.6','top-p = 0.95','top-k = 64','min-p = 0.05','flash-attn = on','jinja = true',
             'reasoning-effort = high',`cache-type-k = ${p.kv}`,`cache-type-v = ${p.kv}`,'cache-prompt = true',
             name === 'studio' ? 'load-mode = mmap' : 'load-mode = none','no-mmproj = true',
             'verbosity = 4','cors-origins = http://127.0.0.1:9931'])

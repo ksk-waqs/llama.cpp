@@ -19,6 +19,7 @@ function purpose(values) {
         return;
     }
     let [action, sub, option] = args;
+    if (tool === 'glimmer' && ['check', 'verify'].includes(action?.toLowerCase())) return 'check';
     if (tool === 'npx') return purpose(args.slice(action === '--no-install' ? 1 : 0));
     if (['uv', 'poetry'].includes(tool) && action === 'run' && sub) return purpose(args.slice(1));
     if (['pwsh', 'powershell'].includes(tool) && args.length) {
@@ -51,11 +52,15 @@ function purpose(values) {
         if (/^test(?::[\w-]+)?$/.test(action)) return 'test';
         if (/^build(?::[\w-]+)?$/.test(action)) return 'build';
         if (/^(?:check|verify|validate|lint|typecheck)(?::[\w-]+)?$/.test(action)) return 'check';
+        if (['pnpm', 'yarn', 'bun'].includes(tool) &&
+            ['vitest', 'jest', 'playwright', 'tsc', 'eslint', 'svelte-check', 'oxlint', 'oxfmt', 'biome'].includes(action?.toLowerCase())) {
+            return purpose(args);
+        }
     }
     if (tool === 'node' && action) {
         if (action === '--test') return 'test';
         if (action === '--check' && sub) return 'check';
-        const file = /^(?:(?:[\p{L}\p{N}_.:/\\-]+)[\\/])?(test|check|verify)(?:[-._][\w.-]+)*\.[cm]?[jt]s$/iu.exec(action);
+        const file = /^(?:(?:[\p{L}\p{N}_.:/\\-]+)[\\/])?(test|check|verify|shot-ui)(?:[-._][\w.-]+)*\.[cm]?[jt]s$/iu.exec(action);
         if (file) return file[1].toLowerCase() === 'test' ? 'test' : 'check';
     }
     if (['py', 'python', 'python3'].includes(tool) && action) {
@@ -93,7 +98,7 @@ export function commandInfo(raw) {
     if (typeof raw !== 'string' || raw.length > 512 || /[\n\r\0]/.test(raw)) return;
     let cmd = raw.trim();
     let dir = '';
-    const cd = /^cd ([\p{L}\p{N}_.:/\\-]+) && (.*)$/u.exec(cmd);
+    const cd = /^(?:cd|Set-Location)\s+([\p{L}\p{N}_.:/\\-]+)\s*(?:&&|;)\s*(.*)$/iu.exec(cmd);
     if (cd) [, dir, cmd] = cd;
     cmd = cmd.replace(/(?: +2>(?:&1|\/dev\/null|nul))+$/i, '');
     // Пробелы внутри кавычек относятся к одному пути. Подстановки, операторы
@@ -123,8 +128,15 @@ export function commandList(raw) {
     const single = commandInfo(raw);
     if (single) return [single];
     if (typeof raw !== 'string' || raw.length > 512 || /[\n\r\0]/.test(raw)) return [];
+    const psGuarded = /^(.+?)\s*;\s*if\s*\(\s*(?:\$LASTEXITCODE\s*-eq\s*0|\$\?)\s*\)\s*\{\s*([^{};]+?)\s*\}$/iu.exec(raw.trim());
+    if (psGuarded) {
+        const first = commandInfo(psGuarded[1]);
+        const prefix = first?.dir ? `cd ${first.dir} && ` : '';
+        const second = commandInfo(prefix + psGuarded[2]);
+        return first && second && [first, second].filter(c => c.tests).length <= 1 ? [first, second] : [];
+    }
     const parts = raw.trim().split(/\s*&&\s*/);
-    const prefix = /^cd [\p{L}\p{N}_.:/\\-]+$/u.test(parts[0]) ? parts.shift() + ' && ' : '';
+    const prefix = /^(?:cd|Set-Location)\s+[\p{L}\p{N}_.:/\\-]+$/iu.test(parts[0]) ? 'cd ' + parts.shift().replace(/^(?:cd|Set-Location)\s+/iu, '') + ' && ' : '';
     if (parts.length < 2 || parts.length > 8) return [];
     const commands = parts.map(part => commandInfo(prefix + part));
     return commands.every(Boolean) && commands.filter(c => c.tests).length <= 1 ? commands : [];
@@ -149,6 +161,7 @@ export function discoverChecks(cwd) {
     const found = [];
     const add = cmd => { if (cmd && !found.includes(cmd) && found.length < 4) found.push(cmd); };
     try {
+        if (existsSync(join(cwd, 'Glimmer.cmd'))) add(process.platform === 'win32' ? '.\\Glimmer.cmd check' : './Glimmer.cmd check');
         if (existsSync(join(cwd, 'verify.ps1'))) add('pwsh -NoProfile -File verify.ps1');
         if (existsSync(join(cwd, 'tools', 'tasks', 'check.py'))) add('python tools/tasks/check.py');
         const pkgPath = join(cwd, 'package.json');
@@ -303,7 +316,7 @@ function harmlessPipePart(part) {
     const plain = unquoted(part);
     // Запрещаем перенаправление stdout в файл (кроме stderr 2>&1 / 2>/dev/null / 2>NUL) и флаги записи.
     if (/(?:^|[^2])>|>>|--(?:output|ext-diff|exec)(?:[ =]|$)/i.test(plain)) return false;
-    if (/^(?:git(?: -C (?:""|[\p{L}\p{N}_.:/\\-]+))? (?:diff|status|log|show|ls-files|add|commit|rev-parse|remote|tag|worktree list|branch(?: (?:--show-current|--list|-l|-a|-v))?|config(?: (?:--get|--list|user\.[a-z]+))?)|orca (?:orchestration|bot|repo|worktree|status)|cd|ls|pwd|dir|cat|rg|grep|egrep|fgrep|head|tail|wc|echo|sleep|true|findstr|Get-Content|Get-ChildItem)(?: |$)/iu.test(plain.trim())) {
+    if (/^(?:git(?: -C (?:""|[\p{L}\p{N}_.:/\\-]+))? (?:diff|status|log|show|ls-files|add|commit|rev-parse|remote|tag|worktree list|branch(?: (?:--show-current|--list|-l|-a|-v))?|config(?: (?:--get|--list|user\.[a-z]+))?)|orca (?:orchestration|bot|repo|worktree|status)|cd|Set-Location|ls|pwd|dir|cat|rg|grep|egrep|fgrep|head|tail|wc|echo|sleep|true|findstr|Get-Content|Get-ChildItem|Select-String|Select-Object|Measure-Object|Test-Path|Resolve-Path)(?: |$)/iu.test(plain.trim())) {
         return true;
     }
     return false;

@@ -9,7 +9,7 @@ const noRun = /(?:(?:не (?:запускай|выполняй|прогоняй)
 const question = /^(?:как |что |почему |зачем |расскажи|объясни|переведи|напиши (?:пример|текст|письмо)|how |what |explain )/iu;
 const follow = /^(?:продолж[аи]|доделай|повтори|теперь |ещ[её] |заодно |вернись |да[,.! ]|исправь это|continue|resume|try again|also )/iu;
 
-const explorer = name => ['read', 'ls', 'find', 'grep', 'glob'].includes(name);
+const explorer = name => ['read', 'ls', 'find', 'grep', 'glob', 'repo_map', 'api_lookup'].includes(name);
 export const type = 'glimmer.task.v1';
 export const repair = 'glimmer.recheck.v1';
 export const textOf = message => typeof message?.content === 'string' ? message.content :

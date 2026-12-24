@@ -19,6 +19,7 @@ const testFiles = [
     join(toolsDir, 'pi.test.mjs'),
     join(toolsDir, 'pi-test.test.mjs'),
     join(toolsDir, 'bench.test.mjs'),
+    join(toolsDir, 'eval-tasks.test.mjs'),
     join(rootDir, 'local/desktop/orca.test.mjs'),
 ].filter(existsSync);
 

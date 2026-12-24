@@ -2,9 +2,11 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { deflateRawSync } from 'node:zlib';
 import test from 'node:test';
-import { checkResult, codeFile, commandInfo, discoverChecks, fingerprint, harmless, requestedCommands } from './agent/checks.mjs';
+import { checkResult, codeFile, commandInfo, commandList, discoverChecks, fingerprint, harmless, requestedCommands } from './agent/checks.mjs';
 import { compactSkills, instruct, local, preferences, preserveQwenPrefix, project, rememberQwenSession } from './agent/context.mjs';
+import { buildRepoMap, clearKnowledgeCache, compactCommandOutput, detectProjectStack, filterSkillsForProject, jitHintForFile, lookupApi, projectBrief, quickLintFile } from './agent/knowledge.mjs';
 import { begin, decide, record, repair, restore, reviewing, startCall, type } from './agent/task.mjs';
 import { verified } from './agent/stream.mjs';
 
@@ -867,4 +869,229 @@ test('Постановка от цели (без диктовки шагов), �
     assert.equal(outcome(flakyTask, root, 'Устранил гонку таймеров.'), 'retry');
     check(flakyTask, root, 'pnpm test', 0, '3 passed');
     assert.equal(outcome(flakyTask, root, 'Устранил гонку таймеров и проверил тестами.'), 'pass');
+});
+
+function buildMiniZip(entryName, content) {
+    const nameBuf = Buffer.from(entryName, 'utf8');
+    const rawBuf = Buffer.from(content, 'utf8');
+    const compBuf = deflateRawSync(rawBuf);
+
+    const lfh = Buffer.alloc(30);
+    lfh.writeUInt32LE(0x04034b50, 0);
+    lfh.writeUInt16LE(20, 4);
+    lfh.writeUInt16LE(8, 8);
+    lfh.writeUInt32LE(compBuf.length, 18);
+    lfh.writeUInt32LE(rawBuf.length, 22);
+    lfh.writeUInt16LE(nameBuf.length, 26);
+
+    const cdOffset = lfh.length + nameBuf.length + compBuf.length;
+    const cdfh = Buffer.alloc(46);
+    cdfh.writeUInt32LE(0x02014b50, 0);
+    cdfh.writeUInt16LE(20, 4);
+    cdfh.writeUInt16LE(20, 6);
+    cdfh.writeUInt16LE(8, 10);
+    cdfh.writeUInt32LE(compBuf.length, 20);
+    cdfh.writeUInt32LE(rawBuf.length, 24);
+    cdfh.writeUInt16LE(nameBuf.length, 28);
+    cdfh.writeUInt32LE(0, 42);
+
+    const cdSize = cdfh.length + nameBuf.length;
+    const eocd = Buffer.alloc(22);
+    eocd.writeUInt32LE(0x06054b50, 0);
+    eocd.writeUInt16LE(1, 8);
+    eocd.writeUInt16LE(1, 10);
+    eocd.writeUInt32LE(cdSize, 12);
+    eocd.writeUInt32LE(cdOffset, 16);
+
+    return Buffer.concat([lfh, nameBuf, compBuf, cdfh, nameBuf, eocd]);
+}
+
+test('Доменная фильтрация навыков под стек проекта без сброса KV-кэша и сохранение локальных навыков репо', t => {
+    clearKnowledgeCache();
+    const svelteDir = directory(t);
+    writeFileSync(join(svelteDir, 'svelte.config.js'), 'export default {};\n');
+    writeFileSync(join(svelteDir, 'package.json'), JSON.stringify({ devDependencies: { svelte: '^5.0.0' } }));
+    mkdirSync(join(svelteDir, '.agents', 'skills', 'custom-local'), { recursive: true });
+
+    const mcDir = directory(t);
+    writeFileSync(join(mcDir, 'gradle.properties'), 'minecraft_version=26.3\nneo_version=26.3.0.3-beta\n');
+    writeFileSync(join(mcDir, 'build.gradle'), 'plugins { id "net.neoforged.moddev" }\n');
+
+    const muravaDir = mkdtempSync(join(tmpdir(), 'murava-test-'));
+    t.after(() => rmSync(muravaDir, { recursive: true, force: true }));
+    writeFileSync(join(muravaDir, 'Cargo.toml'), '[package]\nname = "murava"\nversion = "0.1.0"\n');
+
+    const catalog = [
+        'svelte-ui-craft', 'impeccable', 'ask-sonner', 'whiteboard', 'goal-loop', 'ru-text',
+        'neoforge-verify', 'mob-add', 'mc-item-icon',
+        'scenario-blender-expert', 'scenario-blender-sculpting', 'scenario-blender-hair',
+    ].map(name => ({
+        name,
+        description: 'Навык ' + name,
+        filePath: join('C:\\global\\skills', name, 'SKILL.md'),
+    }));
+    catalog.push({
+        name: 'custom-local',
+        description: 'Проектный навык',
+        filePath: join(svelteDir, '.agents', 'skills', 'custom-local', 'SKILL.md'),
+    });
+
+    const svelteNames = filterSkillsForProject(catalog, svelteDir).map(s => s.name);
+    assert.ok(svelteNames.includes('svelte-ui-craft'));
+    assert.ok(svelteNames.includes('custom-local'));
+    assert.ok(svelteNames.includes('scenario-blender-expert'));
+    assert.ok(!svelteNames.includes('neoforge-verify'));
+    assert.ok(!svelteNames.includes('mob-add'));
+    assert.ok(!svelteNames.includes('ask-sonner'));
+    assert.ok(!svelteNames.includes('scenario-blender-hair'));
+
+    const mcNames = filterSkillsForProject(catalog, mcDir).map(s => s.name);
+    assert.ok(mcNames.includes('neoforge-verify'));
+    assert.ok(mcNames.includes('mob-add'));
+    assert.ok(mcNames.includes('whiteboard'));
+    assert.ok(!mcNames.includes('svelte-ui-craft'));
+    assert.ok(!mcNames.includes('impeccable'));
+
+    const muravaNames = filterSkillsForProject(catalog, muravaDir).map(s => s.name);
+    assert.ok(muravaNames.includes('scenario-blender-sculpting'));
+    assert.ok(!muravaNames.includes('svelte-ui-craft'));
+    assert.ok(!muravaNames.includes('neoforge-verify'));
+
+    const opt1 = { cwd: svelteDir, skills: catalog, selectedTools: ['read'], sections: {} };
+    const opt2 = { cwd: svelteDir, skills: catalog, selectedTools: ['read'], sections: {} };
+    compactSkills(opt1, 'добавь моба в майнкрафт');
+    compactSkills(opt2, 'сверстай кнопку на рунах');
+    assert.equal(opt1.sections.skills, opt2.sections.skills);
+    assert.doesNotMatch(opt1.sections.skills, /neoforge-verify/);
+});
+
+test('JIT-памятки всплывают один раз на стек, а микро-гейт quickLintFile ловит Svelte 4, битый синтаксис и заглушки', t => {
+    clearKnowledgeCache();
+    const root = directory(t);
+    writeFileSync(join(root, 'svelte.config.js'), 'export default {};\n');
+    writeFileSync(join(root, 'gradle.properties'), 'minecraft_version=26.3\nneo_version=26.3.0.3-beta\n');
+    writeFileSync(join(root, 'build.gradle'), 'plugins { id "net.neoforged.moddev" }\n');
+
+    const seen = new Set();
+    const h1 = jitHintForFile(root, 'src/Button.svelte', seen);
+    assert.match(h1, /памятка Svelte 5/);
+    assert.equal(jitHintForFile(root, 'src/Other.svelte', seen), '');
+    const h2 = jitHintForFile(root, 'src/Mod.java', seen);
+    assert.match(h2, /NeoForge 26\.3\.0\.3-beta/);
+    assert.equal(jitHintForFile(root, 'src/Block.java', seen), '');
+
+    mkdirSync(join(root, 'src'), { recursive: true });
+    writeFileSync(join(root, 'src', 'Bad.svelte'), [
+        '<script>',
+        '  import { $state } from "svelte";',
+        '  export let count = 0;',
+        '</script>',
+        '<div on:click={() => count++}><slot /></div>',
+        '<style>.box { transition: all 0.3s; }</style>',
+    ].join('\n'));
+    const svelteLint = quickLintFile(root, 'src/Bad.svelte');
+    assert.match(svelteLint, /svelte5-rune-import/);
+    assert.match(svelteLint, /svelte4-export-let/);
+    assert.match(svelteLint, /svelte4-event-directive/);
+    assert.match(svelteLint, /svelte4-slot/);
+    assert.match(svelteLint, /css-transition-all/);
+
+    writeFileSync(join(root, 'src', 'Good.svelte'), [
+        '<script lang="ts">',
+        '  import type { Snippet } from "svelte";',
+        '  let { children }: { children?: Snippet } = $props();',
+        '</script>',
+        '<button type="button">{@render children?.()}</button>',
+    ].join('\n'));
+    assert.equal(quickLintFile(root, 'src/Good.svelte'), '');
+
+    writeFileSync(join(root, 'src', 'broken.mjs'), 'export function f( {\n  return 1;\n}\n');
+    assert.match(quickLintFile(root, 'src/broken.mjs'), /синтаксическая ошибка Node\.js/);
+
+    writeFileSync(join(root, 'src', 'cut.ts'), 'export function run() {\n  // ... existing code\n}\n');
+    assert.match(quickLintFile(root, 'src/cut.ts', 'export function run() {\n  return 42;\n}\n'), /комментарий-заглушка/);
+
+    writeFileSync(join(root, 'package.json'), '{ "name": "x", }');
+    assert.match(quickLintFile(root, 'package.json'), /невалидный JSON/);
+    writeFileSync(join(root, 'tsconfig.json'), '{ /* JSONC comment */ "compilerOptions": {} }');
+    assert.equal(quickLintFile(root, 'tsconfig.json'), '');
+});
+
+test('PowerShell-связки с проверкой LASTEXITCODE, прямые раннеры pnpm и сжатие длинных логов сборки', t => {
+    const root = directory(t);
+    assert.equal(commandInfo('cd ui; pnpm test')?.key, 'ui / pnpm test');
+    assert.equal(commandInfo('Set-Location ui; pnpm vitest run')?.tests, true);
+    assert.equal(commandInfo('pnpm svelte-check')?.tests, false);
+    assert.equal(commandInfo('.\\Glimmer.cmd check')?.tests, false);
+    assert.equal(commandInfo('node E:/DEV/skills/skills/svelte-ui-craft/scripts/shot-ui.mjs http://127.0.0.1:4173 .tmp')?.tests, false);
+
+    const psChain = commandList('pnpm test; if ($LASTEXITCODE -eq 0) { pnpm run build }');
+    assert.equal(psChain.length, 2);
+    assert.equal(psChain[0].tests, true);
+    assert.equal(psChain[1].build, true);
+    assert.deepEqual(commandList('pnpm test; pnpm run build'), []);
+
+    assert.equal(harmless('Get-ChildItem src | Select-Object Name'), true);
+    assert.equal(harmless('Select-String -Path src/app.ts -Pattern "foo"'), true);
+    assert.equal(harmless('Test-Path package.json'), true);
+
+    writeFileSync(join(root, 'Glimmer.cmd'), '@echo off\r\n');
+    assert.ok(discoverChecks(root).some(c => c.includes('Glimmer.cmd check')));
+    const brief = projectBrief(root, discoverChecks(root));
+    assert.match(brief, /Glimmer\.cmd check/);
+    const instructed = instruct({ messages: [{ role: 'system', content: 'Base' }] }, 'Prefs', brief);
+    assert.match(instructed.messages[0].content, /Glimmer\.cmd check/);
+
+    const hugeLog = [
+        'cargo test',
+        ...Array.from({ length: 500 }, (_, i) => `   Compiling dep_${i} v0.1.0`),
+        'middle padding '.repeat(900),
+        'error[E0425]: cannot find value `missing_var` in this scope',
+        'more padding '.repeat(900),
+        'test result: FAILED. 12 passed; 1 failed',
+    ].join('\n');
+    const compacted = compactCommandOutput(hugeLog, 4000);
+    assert.ok(compacted.length < hugeLog.length);
+    assert.match(compacted, /error\[E0425\]/);
+    assert.match(compacted, /test result: FAILED/);
+
+    const task = begin(user('Проверь сборку.'));
+    const longOut = 'line\n'.repeat(1200) + 'PASS summary';
+    const b1 = { role: 'toolResult', toolName: 'powershell', toolCallId: 'p1', content: [{ type: 'text', text: longOut }] };
+    const b2 = { ...b1, toolCallId: 'p2' };
+    const projected = project([b1, b2], [], task);
+    assert.equal(projected[0], b1);
+    assert.match(projected[1].content[0].text, /Точный повтор вывода команды/);
+    assert.match(projected[1].content[0].text, /PASS summary/);
+});
+
+test('buildRepoMap и lookupApi читают Svelte 5, локальные .d.ts и классы из *-sources.jar в памяти', t => {
+    clearKnowledgeCache();
+    const root = directory(t);
+    writeFileSync(join(root, 'package.json'), JSON.stringify({ dependencies: { demo: '1.0.0' } }));
+    writeFileSync(join(root, 'gradle.properties'), 'minecraft_version=26.3\nneo_version=26.3.0.3-beta\n');
+    writeFileSync(join(root, 'build.gradle'), 'plugins { id "net.neoforged.moddev" }\n');
+
+    mkdirSync(join(root, 'src', 'lib'), { recursive: true });
+    writeFileSync(join(root, 'src', 'lib', 'Card.svelte'), '<script lang="ts">\nlet { title, count = 0 }: CardProps = $props();\n</script>\n<h1>{title}</h1>\n');
+    writeFileSync(join(root, 'src', 'lib', 'math.ts'), 'export function clampValue(x: number, min: number, max: number) { return Math.min(max, Math.max(min, x)); }\n');
+
+    mkdirSync(join(root, 'node_modules', 'demo'), { recursive: true });
+    writeFileSync(join(root, 'node_modules', 'demo', 'package.json'), JSON.stringify({ name: 'demo', types: 'index.d.ts' }));
+    writeFileSync(join(root, 'node_modules', 'demo', 'index.d.ts'), 'export interface DemoConfig {\n  readonly endpoint: string;\n  readonly retries?: number;\n}\n');
+
+    mkdirSync(join(root, 'build', 'moddev', 'artifacts'), { recursive: true });
+    const jarBytes = buildMiniZip(
+        'net/minecraft/client/gui/FakeScreenExtractor.java',
+        'package net.minecraft.client.gui;\npublic class FakeScreenExtractor {\n  public static final int FLAG_COOKING = 7;\n  public void drawWidget(int x, int y) {}\n}\n',
+    );
+    writeFileSync(join(root, 'build', 'moddev', 'artifacts', 'minecraft-patched-26.3.0.3-beta-sources.jar'), jarBytes);
+
+    const map = buildRepoMap(root);
+    assert.match(map, /Card\.svelte.*\$props \{ title, count \}: CardProps/);
+    assert.match(map, /math\.ts.*fn clampValue/);
+
+    assert.match(lookupApi(root, { symbol: '$derived' }), /Встроенный примитив Svelte 5/);
+    assert.match(lookupApi(root, { symbol: 'DemoConfig' }), /readonly endpoint: string/);
+    assert.match(lookupApi(root, { symbol: 'FakeScreenExtractor', query: 'COOKING' }), /FLAG_COOKING = 7/);
 });

@@ -197,8 +197,8 @@ export function preset(name, weights, additionalMiB = 0) {
         'flash-attn': 'on', 'cache-type-k': p.kv, 'cache-type-v': p.kv,
         'cache-prompt': true, 'cache-ram': cacheRam, 'ctx-checkpoints': 6, 'checkpoint-min-step': minStep,
         'batch-size': 512, 'ubatch-size': p.micro,
-        jinja: true, 'reasoning-effort': 'high', temp: '1.0', 'top-k': 64,
-        'top-p': 0.95, 'min-p': '0.0', 'spec-type': p.draft ? 'draft-dflash2' : 'none',
+        jinja: true, 'reasoning-effort': 'high', temp: '0.6', 'top-k': 64,
+        'top-p': 0.95, 'min-p': '0.05', 'spec-type': p.draft ? 'draft-dflash2' : 'none',
     };
     if (p.draft) Object.assign(options, {
         'spec-draft-model': iniPath(draftPath), 'spec-draft-ngl': p.layers,
