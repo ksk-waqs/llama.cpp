@@ -245,11 +245,11 @@ function verifiedLong({ report, settings, profile: name }) {
             if (!Number.isSafeInteger(before[k]) || before[k] < 0 || !Number.isSafeInteger(after[k]) ||
                 after[k] - before[k] !== s[k]) return false;
         }
-        // У границы выдачи число предлагаемых токенов может сокращаться.
+        // В многоветвевом BFS-дереве фактическая глубина раунда лежит в диапазоне [1, draft].
         const maxProposed = s.rounds * draft;
         return s.accepted > 0 && s.accepted <= s.proposed && s.rounds > 0 && s.rounds <= s.proposed &&
             s.accepted + s.rounds >= 510 && s.accepted + s.rounds <= 511 &&
-            s.proposed <= maxProposed && s.proposed >= maxProposed - draft * (draft - 1) / 2;
+            s.proposed <= maxProposed;
     });
     if (!valid) return false;
     const rates = long.samples.map(s => s.decodeTps).sort((a, b) => a - b);

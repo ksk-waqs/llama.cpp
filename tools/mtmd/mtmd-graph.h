@@ -54,6 +54,9 @@ struct mtmd_graph {
 
     mtmd_graph(mtmd_subcontext * ctx, const mtmd_image_f32 & img);
 
+    mtmd_graph(const mtmd_model & custom_model, const mtmd_image_f32_batch & batch,
+               mtmd_flash_attn_type fa_type, std::vector<uint8_t> & meta_buf, int max_nodes);
+
     // build sub-graph, reuse buf from parent
     mtmd_graph(const mtmd_graph & parent);
 

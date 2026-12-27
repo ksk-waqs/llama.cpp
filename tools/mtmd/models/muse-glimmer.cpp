@@ -137,3 +137,161 @@ ggml_cgraph * mtmd_graph_muse_glimmer::build() {
     ggml_build_forward_expand(gf, x);
     return gf;
 }
+
+ggml_cgraph * mtmd_graph_muse_glimmer::build_ephemeral_stem(
+        ggml_tensor * inp_raw_gpu, ggml_tensor * sp_perm_gpu, ggml_tensor * x_dst_gpu) {
+    GGML_ASSERT(n_batch == 1 || n_batch == 2);
+
+    const int n_tok = n_patches;
+    const int n_per_side = (int) std::sqrt(model.position_embeddings->ne[1]);
+    const bool swap_pos_wh = model.proj_type == PROJECTOR_TYPE_MUSE_GLIMMER;
+    const int pos_w_out = swap_pos_wh ? n_patches_y : n_patches_x;
+    const int pos_h_out = swap_pos_wh ? n_patches_x : n_patches_y;
+
+    ggml_tensor * pos_embd = ggml_reshape_3d(ctx0, model.position_embeddings, n_embd, n_per_side, n_per_side);
+    pos_embd = ggml_permute(ctx0, pos_embd, 2, 0, 1, 3);
+    pos_embd = ggml_interpolate(ctx0, pos_embd, pos_w_out, pos_h_out, n_embd, 1, GGML_SCALE_MODE_BILINEAR);
+    pos_embd = ggml_permute(ctx0, pos_embd, 1, 2, 0, 3);
+    pos_embd = ggml_cont_2d(ctx0, pos_embd, n_embd, n_tok);
+
+    ggml_tensor * x = nullptr;
+    const size_t nb1 = ggml_row_size(inp_raw_gpu->type, img.nx());
+    const size_t nb2 = ggml_row_size(inp_raw_gpu->type, img.nx() * img.ny());
+    if (model.patch_embeddings_1 != nullptr) {
+        if (n_batch == 1) {
+            x = ggml_add(ctx0,
+                ggml_conv_2d(ctx0, model.patch_embeddings_0, inp_raw_gpu, patch_size, patch_size, 0, 0, 1, 1),
+                ggml_conv_2d(ctx0, model.patch_embeddings_1, inp_raw_gpu, patch_size, patch_size, 0, 0, 1, 1));
+        } else {
+            ggml_tensor * inp_0 = ggml_view_3d(ctx0, inp_raw_gpu, img.nx(), img.ny(), 3, nb1, nb2, 0);
+            ggml_tensor * inp_1 = ggml_view_3d(ctx0, inp_raw_gpu, img.nx(), img.ny(), 3, nb1, nb2, nb2 * 3);
+            x = ggml_add(ctx0,
+                ggml_conv_2d(ctx0, model.patch_embeddings_0, inp_0, patch_size, patch_size, 0, 0, 1, 1),
+                ggml_conv_2d(ctx0, model.patch_embeddings_1, inp_1, patch_size, patch_size, 0, 0, 1, 1));
+        }
+        x = ggml_reshape_2d(ctx0, x, n_tok, n_embd);
+        x = ggml_cont(ctx0, ggml_transpose(ctx0, x));
+    } else if (n_batch == 2) {
+        ggml_tensor * inp_0 = ggml_view_3d(ctx0, inp_raw_gpu, img.nx(), img.ny(), 3, nb1, nb2, 0);
+        ggml_tensor * inp_1 = ggml_view_3d(ctx0, inp_raw_gpu, img.nx(), img.ny(), 3, nb1, nb2, nb2 * 3);
+        ggml_tensor * inp_avg = ggml_scale(ctx0, ggml_add(ctx0, inp_0, inp_1), 0.5f);
+        x = ggml_conv_2d(ctx0, model.patch_embeddings_0, inp_avg, patch_size, patch_size, 0, 0, 1, 1);
+        x = ggml_reshape_2d(ctx0, x, n_tok, n_embd);
+        x = ggml_cont(ctx0, ggml_transpose(ctx0, x));
+    } else {
+        x = ggml_conv_2d(ctx0, model.patch_embeddings_0, inp_raw_gpu, patch_size, patch_size, 0, 0, 1, 1);
+        x = ggml_reshape_3d(ctx0, x, n_patches, n_embd, n_batch);
+        x = ggml_cont(ctx0, ggml_transpose(ctx0, x));
+        if (model.patch_bias) {
+            x = ggml_add(ctx0, x, model.patch_bias);
+        }
+    }
+
+    x = ggml_add(ctx0, x, pos_embd);
+    x = ggml_get_rows(ctx0, x, sp_perm_gpu);
+    x = ggml_reshape_2d(ctx0, x, n_embd, n_tok);
+    if (model.pre_ln_w) {
+        x = build_norm(x, model.pre_ln_w, model.pre_ln_b, NORM_TYPE_NORMAL, eps, -1);
+    }
+
+    ggml_tensor * out = ggml_cpy(ctx0, x, x_dst_gpu);
+    ggml_build_forward_expand(gf, out);
+    return gf;
+}
+
+ggml_cgraph * mtmd_graph_muse_glimmer::build_ephemeral_layers(
+        ggml_tensor * x_src_gpu, ggml_tensor * x_dst_gpu,
+        ggml_tensor * pos_w_gpu, ggml_tensor * pos_h_gpu,
+        ggml_tensor * sp_mask_gpu, int il_begin, int total_n_layer) {
+    const int n_tok = n_patches;
+    const int sf = hparams.muse_glimmer_sparse_factor;
+    const float rope_base = hparams.rope_theta;
+
+    std::vector<ggml_tensor *> attn_mask_layers(n_layer);
+    for (int i = 0; i < n_layer; ++i) {
+        const int il = il_begin + i;
+        const bool is_global = (il == total_n_layer - 1) || ((il + 1) % sf == 0);
+        attn_mask_layers[i] = is_global ? nullptr : sp_mask_gpu;
+    }
+
+    auto add_pos = [&](ggml_tensor * cur, const mtmd_layer &) {
+        return build_rope_2d(ctx0, cur, pos_w_gpu, pos_h_gpu, rope_base, false);
+    };
+
+    build_vit_opts opts;
+    opts.attn_mask_layers = std::move(attn_mask_layers);
+    opts.skip_post_ln = true;
+
+    ggml_tensor * x_in = ggml_reshape_3d(ctx0, x_src_gpu, n_embd, n_tok, 1);
+    ggml_tensor * x = build_vit(x_in, n_tok, NORM_TYPE_NORMAL, FFN_GELU_ERF, nullptr, add_pos, opts);
+    x = ggml_reshape_2d(ctx0, x, n_embd, n_tok);
+
+    ggml_tensor * out = ggml_cpy(ctx0, x, x_dst_gpu);
+    ggml_build_forward_expand(gf, out);
+    return gf;
+}
+
+ggml_cgraph * mtmd_graph_muse_glimmer::build_ephemeral_head_a(
+        ggml_tensor * x_src_gpu, ggml_tensor * inv_perm_gpu,
+        ggml_tensor * ds_perm_gpu, ggml_tensor * h0_dst_gpu) {
+    const int ds = hparams.n_merge;
+    const int pf = img_batch->is_video ? hparams.video_pool_factor : 1;
+    const int n_tok    = n_patches;
+    const int pooled_x = n_patches_x / pf;
+    const int pooled_y = n_patches_y / pf;
+    const int n_pooled = pooled_x * pooled_y;
+    const int n_out    = (pooled_x / ds) * (pooled_y / ds);
+
+    ggml_tensor * x = x_src_gpu;
+    if (model.post_ln_w) {
+        x = build_norm(x, model.post_ln_w, model.post_ln_b, NORM_TYPE_NORMAL, eps, -1);
+    }
+    x = ggml_reshape_3d(ctx0, x, n_embd, n_tok, 1);
+    x = ggml_get_rows(ctx0, x, inv_perm_gpu);
+
+    if (pf > 1) {
+        x = ggml_reshape_3d(ctx0, x, n_embd, n_patches_x, n_patches_y);
+        x = ggml_cont(ctx0, ggml_permute(ctx0, x, 2, 0, 1, 3));
+        x = ggml_pool_2d(ctx0, x, GGML_OP_POOL_AVG, pf, pf, pf, pf, 0, 0);
+        x = ggml_permute(ctx0, x, 1, 2, 0, 3);
+        x = ggml_cont_2d(ctx0, x, n_embd, n_pooled);
+    }
+
+    x = ggml_get_rows(ctx0, x, ds_perm_gpu);
+    x = ggml_reshape_3d(ctx0, x, n_embd, ds * ds, n_out);
+    x = ggml_permute(ctx0, x, 1, 0, 2, 3);
+    x = ggml_cont(ctx0, x);
+    x = ggml_reshape_2d(ctx0, x, n_embd * ds * ds, n_out);
+
+    x = build_mm(model.mm_0_w, x);
+    x = ggml_gelu_erf(ctx0, x);
+
+    if (h0_dst_gpu != nullptr) {
+        ggml_tensor * out = ggml_cpy(ctx0, x, h0_dst_gpu);
+        ggml_build_forward_expand(gf, out);
+        return gf;
+    }
+
+    x = build_mm(model.mm_1_w, x);
+    x = ggml_gelu_erf(ctx0, x);
+    x = build_mm(model.mm_2_w, x);
+    cb(x, "projected", -1);
+    ggml_set_output(x);
+    ggml_build_forward_expand(gf, x);
+    return gf;
+}
+
+ggml_cgraph * mtmd_graph_muse_glimmer::build_ephemeral_head(
+        ggml_tensor * x_src_gpu, ggml_tensor * inv_perm_gpu, ggml_tensor * ds_perm_gpu) {
+    return build_ephemeral_head_a(x_src_gpu, inv_perm_gpu, ds_perm_gpu, nullptr);
+}
+
+ggml_cgraph * mtmd_graph_muse_glimmer::build_ephemeral_head_b(ggml_tensor * h0_src_gpu) {
+    ggml_tensor * x = build_mm(model.mm_1_w, h0_src_gpu);
+    x = ggml_gelu_erf(ctx0, x);
+    x = build_mm(model.mm_2_w, x);
+    cb(x, "projected", -1);
+    ggml_set_output(x);
+    ggml_build_forward_expand(gf, x);
+    return gf;
+}

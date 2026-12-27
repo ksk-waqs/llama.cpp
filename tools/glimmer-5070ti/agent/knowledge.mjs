@@ -3,6 +3,34 @@ import { closeSync, existsSync, fstatSync, openSync, readdirSync, readFileSync, 
 import { homedir } from 'node:os';
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { inflateRawSync } from 'node:zlib';
+export const BINARY_ARTIFACT_EXTS = new Set([
+    '.exe', '.dll', '.sys', '.ocx', '.cpl', '.efi', '.scr', '.drv',
+    '.so', '.ko', '.elf', '.dylib', '.bundle',
+    '.asar', '.wasm', '.apk', '.aab', '.ipa', '.msix', '.appx',
+    '.jar', '.class', '.dex', '.pyc', '.pyo', '.beam',
+    '.dmp', '.mdmp', '.core', '.pdb', '.gguf', '.safetensors',
+    '.node', '.pyd',
+]);
+
+const VERSIONED_SO_RE = /\.so(?:\.\d+)+$/i;
+
+export function isBinaryArtifactPath(targetPath) {
+    if (typeof targetPath !== 'string' || !targetPath) return false;
+    const base = basename(targetPath).toLowerCase();
+    const ext = extname(base);
+    return BINARY_ARTIFACT_EXTS.has(ext) || VERSIONED_SO_RE.test(base);
+}
+
+let reMod = null;
+let rePromise = null;
+
+export async function inspectBinary(cwd, params, options) {
+    if (!reMod) {
+        rePromise ??= import('./re.mjs').then(m => (reMod = m));
+        await rePromise;
+    }
+    return reMod.inspectBinary(cwd, params, options);
+}
 
 const SKIP_DIRS = new Set([
     '.git', '.agents', 'node_modules', '.pnpm', 'target', 'build', 'dist', 'out', 'coverage',
@@ -120,6 +148,7 @@ function parsePropsFile(text) {
 
 export function clearKnowledgeCache() {
     stackCache.clear();
+    reMod?.clearReaCache();
 }
 
 export function detectProjectStack(cwd) {
@@ -173,6 +202,12 @@ export function detectProjectStack(cwd) {
         hasDep('three') || hasDep('@threlte/core') || has('assets/models'),
     );
 
+    let binaryArtifacts = false;
+    try {
+        const rootEntries = readdirSync(key, { withFileTypes: true }).slice(0, 80);
+        binaryArtifacts = rootEntries.some(entry => entry.isFile() && isBinaryArtifactPath(entry.name));
+    } catch {}
+
     const labels = [];
     if (svelte) labels.push('Svelte 5');
     else if (react) labels.push('React');
@@ -188,10 +223,12 @@ export function detectProjectStack(cwd) {
     if (python) labels.push('Python');
     if (pocketbase) labels.push('PocketBase');
 
-    const recognized = Boolean(svelte || web || tsJs || java || minecraft || rust || go || python);
+    const sourceRecognized = Boolean(svelte || web || tsJs || java || minecraft || rust || go || python);
+    if (!sourceRecognized && binaryArtifacts) labels.push('Binary/RE');
+    const recognized = Boolean(sourceRecognized || binaryArtifacts);
     const value = {
         recognized, skillsHub, svelte, react, sonner, web, tsJs,
-        java, minecraft, rust, go, python, pocketbase, blender3d,
+        java, minecraft, rust, go, python, pocketbase, blender3d, binaryArtifacts,
         neoVersion: gradleProps.neo_version || '',
         mcVersion: gradleProps.minecraft_version || '',
         labels,
@@ -271,6 +308,15 @@ export function jitHintForFile(cwd, targetPath, seenHints) {
         return [
             '[glimmer-local · памятка Rust:',
             '- Точные сигнатуры структур, трейтов и методов установленных крейтов сверяй через `api_lookup` (по версиям из `Cargo.lock`), а изменения проверяй прицельным `cargo check` / `cargo test`.]',
+        ].join('\n');
+    }
+
+    if (isBinaryArtifactPath(targetPath) && !seenHints.has('binary-re')) {
+        seenHints.add('binary-re');
+        return [
+            '[glimmer-local · памятка по бинарным артефактам и реверсу (REA):',
+            '- Не читай сырые бинарники через `read` и не выводи длинные hex-дампы в контекст — вызывай `binary_inspect` (`overview`, `symbols`, `decompile`, `disasm`, `strings`, `xrefs`).',
+            '- Начинай с `binary_inspect` (`action: "overview"`), затем запрашивай конкретные функции по имени или адресу `0x...` в `target`; для узких операций доступен CLI `rea <команда> --format json` (навык `reverse-engineer-anything`).]',
         ].join('\n');
     }
 
@@ -426,8 +472,10 @@ export function quickLintFile(cwd, targetPath, priorText = '') {
 }
 
 const ANSI_RE = /\x1B\[[0-9;]*[A-Za-z]/g;
-const PROGRESS_NOISE_RE = /^(?:\s*(?:Downloading|Downloaded|Compiling|Checking|Resolving|Fetching|Unpacking)\s+\S+.*|\s*\d+%\s*\[.*\]\s*)$/i;
-const ERROR_SIGNAL_RE = /\b(?:error(?:\[\w+\]|[ \t]+[a-z]+\d+)?\s*:|ERR!|FAIL(?:ED|URE)?\b|Exception\b|panic(?:ked)?\b|cannot find symbol|not ok\b|AssertionError|SyntaxError|TypeError|ReferenceError|undefined reference)/i;
+const PROGRESS_NOISE_RE = /^(?:\s*(?:Downloading|Downloaded|Compiling|Checking|Resolving|Fetching|Unpacking)\s+\S+.*|\s*\d+%\s*\[.*\]\s*|\s*\{"rea_progress"\s*:.*|\s*INFO\s+ANALYZING\b.*)$/i;
+const ERROR_SIGNAL_RE = /\b(?:error(?:\[\w+\]|[ \t]+(?:[a-z]+\d+|report))?\s*:|ERR!|FAIL(?:ED|URE)?\b|(?:[A-Za-z]+)?Exception\b|panic(?:ked)?\b|cannot find symbol\b|not ok\b|AssertionError\b|SyntaxError\b|TypeError\b|ReferenceError\b|undefined reference\b|provider_timeout\b|resource_constraint\b|configuration_invalid\b|cleanup_incomplete\b|Unable to (?:lock|open|import|decompile)\b)|"code"\s*:\s*"(?:invalid_request|provider_\w+|resource_constraint|configuration_invalid|target_\w+|analysis_\w+|unsupported_\w+|cleanup_incomplete)"/i;
+const HEX_DUMP_NOISE_RE = /(?:\b[0-9a-f]{2}[ \t]+){8,}/i;
+const RE_SIGNAL_RE = /(?:"evidence_id"\s*:\s*"ev_[0-9a-f]+"|"procedure"\s*:\s*\{|"exports"\s*:\s*\[|"address"\s*:\s*"0x[0-9a-f]+"|(?:^|[\s"[(])0x[0-9a-f]{4,16}\b(?:\s*[:<>]|\s+[A-Za-z_][\w.@$]*)|\bFUN_[0-9a-f]{4,16}\b)/i;
 
 function diagnosticExcerpt(line, at, budget) {
     if (line.length <= budget) return line;
@@ -462,25 +510,62 @@ export function compactCommandOutput(text, limit = 16384) {
     const middleBudget = Math.min(limit, Math.max(256, Math.floor(limit * 0.3)));
     const headLen = Math.floor((limit - middleBudget) * 0.4);
     const tailLen = limit - middleBudget - headLen;
-    const header = limit > 256 ? '\n[… ключевые ошибки из середины вывода …]\n' : '';
+    const errHeader = limit > 256 ? '\n[… ключевые ошибки из середины вывода …]\n' : '';
+    const reHeader = limit > 256 ? '\n[… ключевые адреса и символы из середины вывода …]\n' : '';
     const footer = limit > 256 ? '\n[…]\n' : '';
-    let available = middleBudget - header.length - footer.length;
-    let offset = 0;
+    const maxHeaderLen = Math.max(errHeader.length, reHeader.length);
+    let available = middleBudget - maxHeaderLen - footer.length;
     const highlights = [];
     const seen = new Set();
-    for (const line of filtered) {
-        if (offset >= joined.length - tailLen || available <= 0 || highlights.length >= 28) break;
-        offset += line.length + 1;
-        if (offset <= headLen) continue;
-        const trimmed = line.trim();
-        const at = trimmed.search(ERROR_SIGNAL_RE);
-        if (at < 0 || seen.has(trimmed)) continue;
-        if (highlights.length && available < 64) break;
-        seen.add(trimmed);
-        const excerpt = diagnosticExcerpt(trimmed, at, Math.min(1024, available));
-        highlights.push(excerpt);
-        available -= excerpt.length + 1;
+    let hasErrorHighlights = false;
+
+    const collectPass = (signalRe, isErrorPass) => {
+        let offset = 0;
+        const globalRe = new RegExp(signalRe.source, 'gi');
+        for (const line of filtered) {
+            if (offset >= joined.length - tailLen || available <= 0 || highlights.length >= 28) break;
+            const lineStart = offset;
+            offset += line.length + 1;
+            if (offset <= headLen) continue;
+
+            // Если одна JSON-строка (например, rea --format json) длиннее всего лимита,
+            // вынимаем совпадения прямо из вырезанной середины этой строки.
+            if (line.length > limit) {
+                const subStart = Math.max(0, headLen - lineStart);
+                const subEnd = Math.min(line.length, Math.max(subStart, joined.length - tailLen - lineStart));
+                const midSlice = line.slice(subStart, subEnd);
+                globalRe.lastIndex = 0;
+                for (const m of midSlice.matchAll(globalRe)) {
+                    if (available <= 0 || highlights.length >= 28 || (highlights.length && available < 64)) break;
+                    const snippet = diagnosticExcerpt(midSlice, m.index, Math.min(320, available));
+                    if (seen.has(snippet)) continue;
+                    seen.add(snippet);
+                    highlights.push(snippet);
+                    if (isErrorPass) hasErrorHighlights = true;
+                    available -= snippet.length + 1;
+                }
+                continue;
+            }
+
+            const trimmed = line.trim();
+            if (!isErrorPass && HEX_DUMP_NOISE_RE.test(trimmed)) continue;
+            const at = trimmed.search(signalRe);
+            if (at < 0 || seen.has(trimmed)) continue;
+            if (highlights.length && available < 64) break;
+            seen.add(trimmed);
+            const excerpt = diagnosticExcerpt(trimmed, at, Math.min(1024, available));
+            highlights.push(excerpt);
+            if (isErrorPass) hasErrorHighlights = true;
+            available -= excerpt.length + 1;
+        }
+    };
+
+    collectPass(ERROR_SIGNAL_RE, true);
+    if (available >= 64 && highlights.length < 28) {
+        collectPass(RE_SIGNAL_RE, false);
     }
+
+    const header = hasErrorHighlights ? errHeader : reHeader;
     const middle = highlights.length ? header + highlights.join('\n') + footer : (limit > 32 ? '\n[…]\n' : '…');
     const left = limit - middle.length;
     const head = Math.floor(left * 0.4);

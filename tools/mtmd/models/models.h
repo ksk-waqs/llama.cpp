@@ -1178,8 +1178,21 @@ private:
 
 struct mtmd_graph_muse_glimmer : mtmd_graph {
     mtmd_graph_muse_glimmer(mtmd_subcontext * ctx, const mtmd_image_f32 & img) : mtmd_graph(ctx, img) {}
+    mtmd_graph_muse_glimmer(const mtmd_model & custom_model, const mtmd_image_f32_batch & batch,
+                            mtmd_flash_attn_type fa_type, std::vector<uint8_t> & meta_buf, int max_nodes) :
+        mtmd_graph(custom_model, batch, fa_type, meta_buf, max_nodes) {}
     ggml_cgraph * build() override;
     ggml_tensor * build_mm(ggml_tensor * w, ggml_tensor * x) const override;
+
+    // Подграфы потокового GPU-конвейера (0 МиБ постоянной VRAM в простое).
+    ggml_cgraph * build_ephemeral_stem(ggml_tensor * inp_raw_gpu, ggml_tensor * sp_perm_gpu, ggml_tensor * x_dst_gpu);
+    ggml_cgraph * build_ephemeral_layers(ggml_tensor * x_src_gpu, ggml_tensor * x_dst_gpu,
+                                         ggml_tensor * pos_w_gpu, ggml_tensor * pos_h_gpu,
+                                         ggml_tensor * sp_mask_gpu, int il_begin, int total_n_layer);
+    ggml_cgraph * build_ephemeral_head(ggml_tensor * x_src_gpu, ggml_tensor * inv_perm_gpu, ggml_tensor * ds_perm_gpu);
+    ggml_cgraph * build_ephemeral_head_a(ggml_tensor * x_src_gpu, ggml_tensor * inv_perm_gpu,
+                                         ggml_tensor * ds_perm_gpu, ggml_tensor * h0_dst_gpu);
+    ggml_cgraph * build_ephemeral_head_b(ggml_tensor * h0_src_gpu);
 };
 
 struct mtmd_graph_inkling2v : mtmd_graph {

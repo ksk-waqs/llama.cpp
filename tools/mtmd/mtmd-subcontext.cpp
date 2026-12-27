@@ -110,6 +110,7 @@ mtmd_backends::mtmd_backends(ggml_backend_dev_t device, int n_threads, int max_n
         }
     }, this);
     if (cb_eval != nullptr) {
+        has_cb_eval = true;
         ggml_backend_sched_set_eval_callback(sched.get(), cb_eval, cb_eval_user_data);
     }
 }
@@ -191,7 +192,9 @@ mtmd_subcontext::mtmd_subcontext(const mtmd_model & model, mtmd_backends & backe
         // check batching support
         support_batch = mtmd_get_graph_builder(this, batch)->support_batch();
     }
-    if (params.warmup) {
+    // При активном временном GPU-пути откладываем резервирование CPU compute buffer до реального fallback,
+    // чтобы в простое и на GPU-пути не расходовать сотни МиБ Windows commit.
+    if (params.warmup && !can_use_glimmer_ephemeral_gpu()) {
         warmup(batch);
     }
 }
@@ -1133,6 +1136,859 @@ bool mtmd_subcontext::encode_gen_wav_pieces(mtmd_subctx_encode_params * params, 
     return true;
 }
 
+static bool parse_env_flag(const char * name, int & out_val) {
+    const char * s = std::getenv(name);
+    if (!s || s[0] == '\0') {
+        return false;
+    }
+    if (std::strcmp(s, "1") == 0 || std::strcmp(s, "true") == 0 || std::strcmp(s, "TRUE") == 0 ||
+        std::strcmp(s, "on") == 0 || std::strcmp(s, "ON") == 0) {
+        out_val = 1;
+        return true;
+    }
+    if (std::strcmp(s, "0") == 0 || std::strcmp(s, "false") == 0 || std::strcmp(s, "FALSE") == 0 ||
+        std::strcmp(s, "off") == 0 || std::strcmp(s, "OFF") == 0) {
+        out_val = 0;
+        return true;
+    }
+    out_val = std::atoi(s) != 0 ? 1 : 0;
+    return true;
+}
+
+static int64_t parse_env_i64(const char * name, int64_t def_val) {
+    const char * s = std::getenv(name);
+    if (!s || s[0] == '\0') {
+        return def_val;
+    }
+    char * end = nullptr;
+    const long long v = std::strtoll(s, &end, 10);
+    if (end == s) {
+        return def_val;
+    }
+    return static_cast<int64_t>(v);
+}
+
+bool mtmd_subcontext::can_use_glimmer_ephemeral_gpu() const {
+    if (model.modality != MTMD_MODALITY_VISION ||
+        (model.proj_type != PROJECTOR_TYPE_MUSE_GLIMMER_1_5 && model.proj_type != PROJECTOR_TYPE_MUSE_GLIMMER)) {
+        return false;
+    }
+    // Если проектор уже постоянно размещён на ускорителе (--mmproj-offload), временный путь не нужен.
+    if (backends.backend != backends.backend_cpu) {
+        return false;
+    }
+    if (backends.has_cb_eval || debug_output_embeddings) {
+        return false;
+    }
+    if (!model.buf || !ggml_backend_buffer_is_host(model.buf.get())) {
+        return false;
+    }
+
+    int env_enable = -1;
+    if (parse_env_flag("LLAMA_GLIMMER_EPHEMERAL_VISION_GPU", env_enable)) {
+        if (env_enable == 0) {
+            return false;
+        }
+    } else if (!model.mapped_weights) {
+        // По умолчанию активируется автоматически при LLAMA_GLIMMER_MAP_VISION=1.
+        return false;
+    }
+
+    return ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU) != nullptr;
+}
+
+// Потоковое выполнение проектора зрения Muse-Glimmer на GPU с временными буферами
+// и полным возвратом VRAM в 0 МиБ сразу после кодирования снимка.
+bool mtmd_subcontext::try_encode_glimmer_ephemeral_gpu(mtmd_subctx_encode_params * params) {
+    if (!params || !params->imgs || !params->out_embd) {
+        return false;
+    }
+    if (!can_use_glimmer_ephemeral_gpu()) {
+        return false;
+    }
+
+    const mtmd_image_f32_batch & imgs = *params->imgs;
+    const int n_batch_cur = (int) imgs.entries.size();
+    if (imgs.is_audio || (n_batch_cur != 1 && n_batch_cur != 2)) {
+        return false;
+    }
+
+    const auto & hparams = model.hparams;
+    const int nx = imgs.entries[0].nx();
+    const int ny = imgs.entries[0].ny();
+    const int patch_size = hparams.patch_size;
+    if (patch_size <= 0 || nx <= 0 || ny <= 0 || nx % patch_size != 0 || ny % patch_size != 0) {
+        return false;
+    }
+    for (int b = 1; b < n_batch_cur; ++b) {
+        if (imgs.entries[b].nx() != nx || imgs.entries[b].ny() != ny) {
+            return false;
+        }
+    }
+
+    const int ds = hparams.n_merge;
+    const int pf = imgs.is_video ? hparams.video_pool_factor : 1;
+    const int grid_w = nx / patch_size;
+    const int grid_h = ny / patch_size;
+    if (ds <= 0 || pf <= 0 || grid_w % (ds * pf) != 0 || grid_h % (ds * pf) != 0) {
+        return false;
+    }
+
+    const int n_tok    = grid_w * grid_h;
+    const int pooled_w = grid_w / pf;
+    const int pooled_h = grid_h / pf;
+    const int n_pooled = pooled_w * pooled_h;
+    const int n_out    = (pooled_w / ds) * (pooled_h / ds);
+    const int n_embd   = hparams.n_embd;
+    const int n_layer  = hparams.n_layer;
+    if (n_tok <= 0 || n_out <= 0 || n_layer <= 0 || !model.position_embeddings || !model.patch_embeddings_0 ||
+        !model.mm_0_w || !model.mm_1_w || !model.mm_2_w) {
+        return false;
+    }
+    if (model.patch_embeddings_1 != nullptr && (nx % (patch_size * 2) != 0 || ny % (patch_size * 2) != 0)) {
+        return false;
+    }
+
+    ggml_backend_dev_t gpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
+    if (!gpu_dev) {
+        return false;
+    }
+
+    size_t free_vram = 0;
+    size_t total_vram = 0;
+    ggml_backend_dev_memory(gpu_dev, &free_vram, &total_vram);
+    if (free_vram == 0) {
+        return false;
+    }
+
+    const int64_t min_free_mib = parse_env_i64("LLAMA_GLIMMER_EPHEMERAL_VISION_MIN_FREE_MIB", 0);
+    if (min_free_mib > 0 && free_vram < static_cast<size_t>(min_free_mib) * (1024ull * 1024ull)) {
+        LOG_INF("Glimmer vision: free VRAM %.1f MiB < min threshold %lld MiB, falling back to CPU\n",
+                double(free_vram) / (1024.0 * 1024.0), (long long) min_free_mib);
+        return false;
+    }
+
+    const int64_t reserve_mib = std::max<int64_t>(0, parse_env_i64("LLAMA_GLIMMER_EPHEMERAL_VISION_RESERVE_MIB", 192));
+    const size_t reserve_bytes = static_cast<size_t>(reserve_mib) * (1024ull * 1024ull);
+    if (free_vram <= reserve_bytes) {
+        LOG_INF("Glimmer vision: free VRAM %.1f MiB <= reserve %lld MiB, falling back to CPU\n",
+                double(free_vram) / (1024.0 * 1024.0), (long long) reserve_mib);
+        return false;
+    }
+    const size_t avail_vram = free_vram - reserve_bytes;
+
+    ggml_backend_buffer_type_t gpu_buft = ggml_backend_dev_buffer_type(gpu_dev);
+    if (!gpu_buft) {
+        return false;
+    }
+    const size_t gpu_align = std::max<size_t>(1, ggml_backend_buft_get_alignment(gpu_buft));
+
+    auto tensor_slot_size = [&](const ggml_tensor * t) -> size_t {
+        if (!t) {
+            return 0;
+        }
+        return GGML_PAD(ggml_backend_buft_get_alloc_size(gpu_buft, t), gpu_align);
+    };
+
+    static ggml_tensor * mtmd_layer::* const layer_fields[] = {
+        &mtmd_layer::ln_1_w, &mtmd_layer::ln_1_b,
+        &mtmd_layer::q_w,    &mtmd_layer::q_b,
+        &mtmd_layer::k_w,    &mtmd_layer::k_b,
+        &mtmd_layer::v_w,    &mtmd_layer::v_b,
+        &mtmd_layer::qkv_w,  &mtmd_layer::qkv_b,
+        &mtmd_layer::q_norm, &mtmd_layer::q_norm_b,
+        &mtmd_layer::k_norm, &mtmd_layer::k_norm_b,
+        &mtmd_layer::o_w,    &mtmd_layer::o_b,
+        &mtmd_layer::ls_1_w, &mtmd_layer::attn_post_norm_w,
+        &mtmd_layer::ln_2_w, &mtmd_layer::ln_2_b,
+        &mtmd_layer::ff_up_w,   &mtmd_layer::ff_up_b,
+        &mtmd_layer::ff_gate_w, &mtmd_layer::ff_gate_b,
+        &mtmd_layer::ff_down_w, &mtmd_layer::ff_down_b,
+        &mtmd_layer::ff_post_norm_w,
+        &mtmd_layer::ls_2_w, &mtmd_layer::ls_out_w,
+    };
+
+    const size_t stem_slot_bytes =
+        tensor_slot_size(model.position_embeddings) +
+        tensor_slot_size(model.patch_embeddings_0) +
+        tensor_slot_size(model.patch_embeddings_1) +
+        tensor_slot_size(model.patch_bias) +
+        tensor_slot_size(model.pre_ln_w) +
+        tensor_slot_size(model.pre_ln_b);
+
+    std::vector<size_t> layer_slot_bytes(n_layer, 0);
+    size_t n_weight_clones = 16; // stem + head + 2 flat slot tensors
+    for (int il = 0; il < n_layer; ++il) {
+        size_t sz = 0;
+        for (auto field : layer_fields) {
+            const ggml_tensor * t = model.layers[il].*field;
+            if (t) {
+                sz += tensor_slot_size(t);
+                n_weight_clones++;
+            }
+        }
+        layer_slot_bytes[il] = sz;
+    }
+
+    const size_t head_a_bytes    = tensor_slot_size(model.post_ln_w) + tensor_slot_size(model.post_ln_b) + tensor_slot_size(model.mm_0_w);
+    const size_t head_b_bytes    = tensor_slot_size(model.mm_1_w) + tensor_slot_size(model.mm_2_w);
+    const size_t head_full_bytes = head_a_bytes + head_b_bytes;
+
+    auto calc_max_slot_bytes = [&](int chunk_k, bool split_head) -> size_t {
+        size_t mx = stem_slot_bytes;
+        for (int il = 0; il < n_layer; il += chunk_k) {
+            const int end = std::min(n_layer, il + chunk_k);
+            size_t chunk_sz = 0;
+            for (int j = il; j < end; ++j) {
+                chunk_sz += layer_slot_bytes[j];
+            }
+            mx = std::max(mx, chunk_sz);
+        }
+        if (split_head) {
+            mx = std::max(mx, std::max(head_a_bytes, head_b_bytes));
+        } else {
+            mx = std::max(mx, head_full_bytes);
+        }
+        return GGML_PAD(mx, gpu_align);
+    };
+
+    // Оценка постоянных на время одного вызова буферов состояния и промежуточных вычислений.
+    const size_t state_est_bytes =
+        GGML_PAD((size_t) nx * ny * 3 * n_batch_cur * sizeof(float), gpu_align) +
+        4 * GGML_PAD((size_t) n_tok * sizeof(int32_t), gpu_align) +
+        GGML_PAD((size_t) n_pooled * sizeof(int32_t), gpu_align) +
+        GGML_PAD((size_t) n_tok * n_tok * sizeof(float), gpu_align) + // верхняя граница маски (F32 или F16)
+        2 * GGML_PAD((size_t) n_embd * n_tok * sizeof(float), gpu_align) +
+        GGML_PAD((size_t) model.mm_0_w->ne[1] * n_out * sizeof(float), gpu_align);
+
+    const size_t compute_est_bytes =
+        (size_t) (std::max<int>(hparams.n_ff, n_embd * ds * ds) + 3 * n_embd) * (size_t) n_tok * sizeof(float) +
+        (96ull << 20); // 32 МиБ cuBLAS workspace + запас VMM pool
+
+    struct candidate_plan {
+        int  chunk_k;
+        bool split_head;
+    };
+    const candidate_plan plans[] = {
+        { 4, false },
+        { 2, false },
+        { 1, true  },
+    };
+
+    int  chosen_k = 0;
+    bool split_head = false;
+    size_t max_slot_bytes = 0;
+    for (const auto & pl : plans) {
+        const size_t slot_sz = calc_max_slot_bytes(pl.chunk_k, pl.split_head);
+        const size_t needed  = slot_sz + state_est_bytes + compute_est_bytes;
+        if (needed <= avail_vram) {
+            chosen_k       = pl.chunk_k;
+            split_head     = pl.split_head;
+            max_slot_bytes = slot_sz;
+            break;
+        }
+    }
+
+    if (chosen_k <= 0 || max_slot_bytes == 0) {
+        const size_t min_needed = calc_max_slot_bytes(1, true) + state_est_bytes + compute_est_bytes + reserve_bytes;
+        LOG_INF("Glimmer vision: free VRAM %.1f MiB < required %.1f MiB (with %lld MiB reserve), falling back to CPU\n",
+                double(free_vram) / (1024.0 * 1024.0), double(min_needed) / (1024.0 * 1024.0), (long long) reserve_mib);
+        return false;
+    }
+
+    // RAII-контейнер: порядок полей гарантирует освобождение планировщиков и буферов до закрытия стрима GPU.
+    struct ephemeral_gpu_session {
+        ggml_backend_ptr        compute_backend;
+        ggml_context_ptr        ctx_state;
+        ggml_context_ptr        ctx_weights;
+        ggml_backend_buffer_ptr state_buf;
+        ggml_backend_buffer_ptr gpu_weight_buf;
+        ggml_backend_sched_ptr  sched_stem;
+        ggml_backend_sched_ptr  sched_chunk;
+        ggml_backend_sched_ptr  sched_tail;
+        ggml_backend_sched_ptr  sched_head_a;
+        ggml_backend_sched_ptr  sched_head_b;
+
+        ~ephemeral_gpu_session() {
+            if (compute_backend) {
+                ggml_backend_synchronize(compute_backend.get());
+            }
+        }
+    } sess;
+
+    sess.compute_backend.reset(ggml_backend_dev_init(gpu_dev, nullptr));
+    if (!sess.compute_backend) {
+        LOG_WRN("Glimmer vision: failed to initialize ephemeral GPU stream, falling back to CPU\n");
+        return false;
+    }
+
+    // Определяем режим FlashAttention для GPU без мутации состояния CPU-субконтекста.
+    mtmd_flash_attn_type gpu_fa = flash_attn_type;
+    if (gpu_fa == MTMD_FLASH_ATTN_TYPE_AUTO) {
+        gpu_fa = model.flash_attn_auto ? MTMD_FLASH_ATTN_TYPE_ENABLED : MTMD_FLASH_ATTN_TYPE_DISABLED;
+    }
+
+    auto alloc_state_tensors = [&](mtmd_flash_attn_type fa_mode,
+                                   ggml_tensor *& inp_raw_gpu,
+                                   ggml_tensor *& sp_perm_gpu,
+                                   ggml_tensor *& inv_perm_gpu,
+                                   ggml_tensor *& pos_w_gpu,
+                                   ggml_tensor *& pos_h_gpu,
+                                   ggml_tensor *& ds_perm_gpu,
+                                   ggml_tensor *& sp_mask_gpu,
+                                   ggml_tensor *& x_ping_gpu,
+                                   ggml_tensor *& x_pong_gpu,
+                                   ggml_tensor *& h0_gpu) -> bool {
+        sess.state_buf.reset();
+        sess.ctx_state.reset(ggml_init({ ggml_tensor_overhead() * 16, nullptr, true }));
+        if (!sess.ctx_state) {
+            return false;
+        }
+        ggml_context * cs = sess.ctx_state.get();
+        inp_raw_gpu  = ggml_new_tensor_4d(cs, GGML_TYPE_F32, nx, ny, 3, n_batch_cur);
+        sp_perm_gpu  = ggml_new_tensor_1d(cs, GGML_TYPE_I32, n_tok);
+        inv_perm_gpu = ggml_new_tensor_1d(cs, GGML_TYPE_I32, n_tok);
+        pos_w_gpu    = ggml_new_tensor_1d(cs, GGML_TYPE_I32, n_tok);
+        pos_h_gpu    = ggml_new_tensor_1d(cs, GGML_TYPE_I32, n_tok);
+        ds_perm_gpu  = ggml_new_tensor_1d(cs, GGML_TYPE_I32, n_pooled);
+        const ggml_type mask_type = (fa_mode == MTMD_FLASH_ATTN_TYPE_ENABLED) ? GGML_TYPE_F16 : GGML_TYPE_F32;
+        sp_mask_gpu  = ggml_new_tensor_2d(cs, mask_type, n_tok, n_tok);
+        x_ping_gpu   = ggml_new_tensor_2d(cs, GGML_TYPE_F32, n_embd, n_tok);
+        x_pong_gpu   = ggml_new_tensor_2d(cs, GGML_TYPE_F32, n_embd, n_tok);
+        h0_gpu       = split_head ? ggml_new_tensor_2d(cs, GGML_TYPE_F32, model.mm_0_w->ne[1], n_out) : nullptr;
+
+        sess.state_buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(cs, gpu_buft));
+        return sess.state_buf != nullptr;
+    };
+
+    ggml_tensor * inp_raw_gpu  = nullptr;
+    ggml_tensor * sp_perm_gpu  = nullptr;
+    ggml_tensor * inv_perm_gpu = nullptr;
+    ggml_tensor * pos_w_gpu    = nullptr;
+    ggml_tensor * pos_h_gpu    = nullptr;
+    ggml_tensor * ds_perm_gpu  = nullptr;
+    ggml_tensor * sp_mask_gpu  = nullptr;
+    ggml_tensor * x_ping_gpu   = nullptr;
+    ggml_tensor * x_pong_gpu   = nullptr;
+    ggml_tensor * h0_gpu       = nullptr;
+
+    if (!alloc_state_tensors(gpu_fa, inp_raw_gpu, sp_perm_gpu, inv_perm_gpu, pos_w_gpu, pos_h_gpu,
+                             ds_perm_gpu, sp_mask_gpu, x_ping_gpu, x_pong_gpu, h0_gpu)) {
+        LOG_WRN("Glimmer vision: failed to allocate GPU state buffer, falling back to CPU\n");
+        return false;
+    }
+
+    sess.gpu_weight_buf.reset(ggml_backend_buft_alloc_buffer(gpu_buft, max_slot_bytes));
+    if (!sess.gpu_weight_buf) {
+        LOG_WRN("Glimmer vision: failed to allocate GPU weight slot (%.1f MiB), falling back to CPU\n",
+                double(max_slot_bytes) / (1024.0 * 1024.0));
+        return false;
+    }
+    // Обнуляем слот один раз, чтобы все выравнивающие хвосты матриц Q8_0 были нулевыми без повторных memset.
+    ggml_backend_buffer_clear(sess.gpu_weight_buf.get(), 0);
+    ggml_backend_buffer_set_usage(sess.gpu_weight_buf.get(), GGML_BACKEND_BUFFER_USAGE_COMPUTE);
+
+    sess.ctx_weights.reset(ggml_init({ ggml_tensor_overhead() * (n_weight_clones + 8), nullptr, true }));
+    if (!sess.ctx_weights) {
+        return false;
+    }
+    ggml_context * cw = sess.ctx_weights.get();
+
+    void * const slot_base_ptr = ggml_backend_buffer_get_base(sess.gpu_weight_buf.get());
+    ggml_tensor * slot_flat_gpu = ggml_new_tensor_1d(cw, GGML_TYPE_I8, (int64_t) max_slot_bytes);
+    if (!slot_flat_gpu ||
+        ggml_backend_tensor_alloc(sess.gpu_weight_buf.get(), slot_flat_gpu, slot_base_ptr) != GGML_STATUS_SUCCESS) {
+        return false;
+    }
+
+    enum step_kind {
+        STEP_STEM,
+        STEP_LAYERS,
+        STEP_HEAD_FULL,
+        STEP_HEAD_A,
+        STEP_HEAD_B,
+    };
+
+    struct weight_copy_item {
+        ggml_tensor * dst_tensor;
+        const void *  src_ptr;
+        size_t        nbytes;
+        size_t        pad_offset;
+        size_t        pad_bytes;
+    };
+
+    struct step_desc {
+        step_kind kind;
+        int       il_begin = 0;
+        int       il_count = 0;
+        mtmd_model step_model;
+        std::vector<weight_copy_item> copies;
+    };
+
+    const int n_layer_chunks = (n_layer + chosen_k - 1) / chosen_k;
+    const int n_total_steps  = 1 + n_layer_chunks + (split_head ? 2 : 1);
+    std::vector<step_desc> steps(n_total_steps);
+
+    auto init_step_model_base = [&](mtmd_model & m) {
+        m.modality        = model.modality;
+        m.proj_type       = model.proj_type;
+        m.hparams         = model.hparams;
+        m.max_nodes       = model.max_nodes;
+        m.flash_attn_auto = model.flash_attn_auto;
+        m.mm_2_w          = model.mm_2_w; // только для чтения n_mmproj_embd() в конструкторе mtmd_graph
+    };
+
+    size_t max_pad_bytes = 0;
+    auto bind_weight = [&](step_desc & st, ggml_tallocr & talloc, const ggml_tensor * src) -> ggml_tensor * {
+        if (!src || !src->data) {
+            return nullptr;
+        }
+        ggml_tensor * dst = ggml_dup_tensor(cw, src);
+        ggml_set_name(dst, src->name);
+        const size_t nbytes = ggml_nbytes(src);
+        if (ggml_tallocr_alloc(&talloc, dst) != GGML_STATUS_SUCCESS) {
+            return nullptr;
+        }
+        const size_t alloc_bytes = ggml_backend_buffer_get_alloc_size(sess.gpu_weight_buf.get(), dst);
+        const size_t pad_bytes   = (ggml_is_quantized(dst->type) && alloc_bytes > nbytes) ? (alloc_bytes - nbytes) : 0;
+        const size_t pad_offset  = (size_t) ((const char *) dst->data - (const char *) slot_base_ptr) + nbytes;
+        max_pad_bytes = std::max(max_pad_bytes, pad_bytes);
+        st.copies.push_back({ dst, src->data, nbytes, pad_offset, pad_bytes });
+        return dst;
+    };
+
+    int step_idx = 0;
+    // Этап 0: Stem
+    {
+        step_desc & st = steps[step_idx];
+        st.kind = STEP_STEM;
+        init_step_model_base(st.step_model);
+        ggml_tallocr talloc = ggml_tallocr_new(sess.gpu_weight_buf.get());
+
+        auto bind_req = [&](const ggml_tensor * src, ggml_tensor *& dst_out) -> bool {
+            if (!src) {
+                dst_out = nullptr;
+                return true;
+            }
+            dst_out = bind_weight(st, talloc, src);
+            return dst_out != nullptr;
+        };
+        if (!bind_req(model.position_embeddings, st.step_model.position_embeddings) ||
+            !bind_req(model.patch_embeddings_0,  st.step_model.patch_embeddings_0)  ||
+            !bind_req(model.patch_embeddings_1,  st.step_model.patch_embeddings_1)  ||
+            !bind_req(model.patch_bias,          st.step_model.patch_bias)          ||
+            !bind_req(model.pre_ln_w,            st.step_model.pre_ln_w)            ||
+            !bind_req(model.pre_ln_b,            st.step_model.pre_ln_b)) {
+            return false;
+        }
+        step_idx++;
+    }
+
+    // Этапы 1..M: чанки слоёв ViT
+    for (int il = 0; il < n_layer; il += chosen_k) {
+        const int cnt = std::min(chosen_k, n_layer - il);
+        step_desc & st = steps[step_idx];
+        st.kind     = STEP_LAYERS;
+        st.il_begin = il;
+        st.il_count = cnt;
+        init_step_model_base(st.step_model);
+        st.step_model.hparams.n_layer = cnt;
+        st.step_model.layers.resize(cnt);
+
+        ggml_tallocr talloc = ggml_tallocr_new(sess.gpu_weight_buf.get());
+        for (int j = 0; j < cnt; ++j) {
+            const mtmd_layer & src_l = model.layers[il + j];
+            mtmd_layer & dst_l = st.step_model.layers[j];
+            for (auto field : layer_fields) {
+                const ggml_tensor * src_t = src_l.*field;
+                if (src_t) {
+                    dst_l.*field = bind_weight(st, talloc, src_t);
+                    if (!(dst_l.*field)) {
+                        return false;
+                    }
+                }
+            }
+        }
+        step_idx++;
+    }
+
+    // Финальный этап(ы): Head
+    if (!split_head) {
+        step_desc & st = steps[step_idx];
+        st.kind = STEP_HEAD_FULL;
+        init_step_model_base(st.step_model);
+        ggml_tallocr talloc = ggml_tallocr_new(sess.gpu_weight_buf.get());
+        if ((model.post_ln_w && !(st.step_model.post_ln_w = bind_weight(st, talloc, model.post_ln_w))) ||
+            (model.post_ln_b && !(st.step_model.post_ln_b = bind_weight(st, talloc, model.post_ln_b))) ||
+            !(st.step_model.mm_0_w = bind_weight(st, talloc, model.mm_0_w)) ||
+            !(st.step_model.mm_1_w = bind_weight(st, talloc, model.mm_1_w)) ||
+            !(st.step_model.mm_2_w = bind_weight(st, talloc, model.mm_2_w))) {
+            return false;
+        }
+        step_idx++;
+    } else {
+        {
+            step_desc & st = steps[step_idx];
+            st.kind = STEP_HEAD_A;
+            init_step_model_base(st.step_model);
+            ggml_tallocr talloc = ggml_tallocr_new(sess.gpu_weight_buf.get());
+            if ((model.post_ln_w && !(st.step_model.post_ln_w = bind_weight(st, talloc, model.post_ln_w))) ||
+                (model.post_ln_b && !(st.step_model.post_ln_b = bind_weight(st, talloc, model.post_ln_b))) ||
+                !(st.step_model.mm_0_w = bind_weight(st, talloc, model.mm_0_w))) {
+                return false;
+            }
+            step_idx++;
+        }
+        {
+            step_desc & st = steps[step_idx];
+            st.kind = STEP_HEAD_B;
+            init_step_model_base(st.step_model);
+            ggml_tallocr talloc = ggml_tallocr_new(sess.gpu_weight_buf.get());
+            if (!(st.step_model.mm_1_w = bind_weight(st, talloc, model.mm_1_w)) ||
+                !(st.step_model.mm_2_w = bind_weight(st, talloc, model.mm_2_w))) {
+                return false;
+            }
+            step_idx++;
+        }
+    }
+    GGML_ASSERT(step_idx == n_total_steps);
+
+    ggml_backend_buffer_set_usage(sess.gpu_weight_buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+
+    const int step_max_nodes = std::max(1024, max_nodes);
+    std::vector<std::vector<uint8_t>> meta_bufs(n_total_steps);
+    const size_t step_meta_sz = (size_t) step_max_nodes * ggml_tensor_overhead() + ggml_graph_overhead_custom(step_max_nodes, false);
+    for (int i = 0; i < n_total_steps; ++i) {
+        meta_bufs[i].resize(step_meta_sz);
+    }
+
+    ggml_tensor * x_buf[2] = { x_ping_gpu, x_pong_gpu };
+
+    auto build_step_graph = [&](int idx, int cur_x_in, mtmd_flash_attn_type fa_mode) -> ggml_cgraph * {
+        const step_desc & st = steps[idx];
+        mtmd_graph_muse_glimmer builder(st.step_model, imgs, fa_mode, meta_bufs[idx], step_max_nodes);
+        switch (st.kind) {
+            case STEP_STEM:
+                return builder.build_ephemeral_stem(inp_raw_gpu, sp_perm_gpu, x_buf[0]);
+            case STEP_LAYERS:
+                return builder.build_ephemeral_layers(x_buf[cur_x_in], x_buf[cur_x_in ^ 1],
+                                                      pos_w_gpu, pos_h_gpu, sp_mask_gpu, st.il_begin, n_layer);
+            case STEP_HEAD_FULL:
+                return builder.build_ephemeral_head(x_buf[cur_x_in], inv_perm_gpu, ds_perm_gpu);
+            case STEP_HEAD_A:
+                return builder.build_ephemeral_head_a(x_buf[cur_x_in], inv_perm_gpu, ds_perm_gpu, h0_gpu);
+            case STEP_HEAD_B:
+                return builder.build_ephemeral_head_b(h0_gpu);
+        }
+        return nullptr;
+    };
+
+    auto graph_ops_supported = [&](ggml_cgraph * gf, bool & fa_unsupported) -> bool {
+        fa_unsupported = false;
+        const int n = ggml_graph_n_nodes(gf);
+        for (int i = 0; i < n; ++i) {
+            ggml_tensor * node = ggml_graph_node(gf, i);
+            if (!ggml_backend_supports_op(sess.compute_backend.get(), node)) {
+                if (node->op == GGML_OP_FLASH_ATTN_EXT) {
+                    fa_unsupported = true;
+                }
+                return false;
+            }
+        }
+        return true;
+    };
+
+    // Проверяем поддержку операций на GPU (при AUTO можем переключить маску в F32 без FlashAttention).
+    {
+        bool retry_without_fa = false;
+        int sim_x = 0;
+        for (int i = 0; i < n_total_steps; ++i) {
+            ggml_cgraph * gf = build_step_graph(i, sim_x, gpu_fa);
+            bool fa_unsup = false;
+            if (!gf || !graph_ops_supported(gf, fa_unsup)) {
+                if (fa_unsup && flash_attn_type == MTMD_FLASH_ATTN_TYPE_AUTO && gpu_fa == MTMD_FLASH_ATTN_TYPE_ENABLED) {
+                    retry_without_fa = true;
+                    break;
+                }
+                LOG_WRN("Glimmer vision: ephemeral GPU graph uses unsupported op at step %d, falling back to CPU\n", i);
+                return false;
+            }
+            if (steps[i].kind == STEP_STEM) {
+                sim_x = 0;
+            } else if (steps[i].kind == STEP_LAYERS) {
+                sim_x ^= 1;
+            }
+            // Достаточно проверить Stem, первый полный чанк, возможный хвост и Head.
+            if (steps[i].kind == STEP_LAYERS && i > 1 && steps[i].il_count == chosen_k) {
+                continue;
+            }
+        }
+        if (retry_without_fa) {
+            gpu_fa = MTMD_FLASH_ATTN_TYPE_DISABLED;
+            if (!alloc_state_tensors(gpu_fa, inp_raw_gpu, sp_perm_gpu, inv_perm_gpu, pos_w_gpu, pos_h_gpu,
+                                     ds_perm_gpu, sp_mask_gpu, x_ping_gpu, x_pong_gpu, h0_gpu)) {
+                return false;
+            }
+            x_buf[0] = x_ping_gpu;
+            x_buf[1] = x_pong_gpu;
+            sim_x = 0;
+            for (int i = 0; i < n_total_steps; ++i) {
+                ggml_cgraph * gf = build_step_graph(i, sim_x, gpu_fa);
+                bool fa_unsup = false;
+                if (!gf || !graph_ops_supported(gf, fa_unsup)) {
+                    return false;
+                }
+                if (steps[i].kind == STEP_STEM) {
+                    sim_x = 0;
+                } else if (steps[i].kind == STEP_LAYERS) {
+                    sim_x ^= 1;
+                }
+            }
+        }
+    }
+
+    // Создаём планировщики на общем пуле буферов (последним бэкендом в ggml_backend_sched обязан идти CPU).
+    ggml_backend_t sched_backends[2] = { sess.compute_backend.get(), backends.backend_cpu };
+    ggml_backend_buffer_type_t sched_bufts[2] = {
+        gpu_buft,
+        ggml_backend_get_default_buffer_type(backends.backend_cpu),
+    };
+    sess.sched_stem.reset(ggml_backend_sched_new(sched_backends, sched_bufts, 2, step_max_nodes, false, false));
+    if (!sess.sched_stem) {
+        return false;
+    }
+    auto make_child = [&]() -> ggml_backend_sched_t {
+        return ggml_backend_sched_new_child(sess.sched_stem.get(), sched_backends, sched_bufts, 2, step_max_nodes, false, false);
+    };
+    sess.sched_chunk .reset(make_child());
+    sess.sched_tail  .reset(make_child());
+    sess.sched_head_a.reset(make_child());
+    sess.sched_head_b.reset(make_child());
+    if (!sess.sched_chunk || !sess.sched_tail || !sess.sched_head_a || !sess.sched_head_b) {
+        return false;
+    }
+
+    auto sched_for_step = [&](int idx) -> ggml_backend_sched_t {
+        const step_desc & st = steps[idx];
+        switch (st.kind) {
+            case STEP_STEM:
+                return sess.sched_stem.get();
+            case STEP_LAYERS:
+                if (st.il_count == chosen_k) {
+                    const int sf = hparams.muse_glimmer_sparse_factor;
+                    bool same_mask_pattern = true;
+                    for (int j = 0; j < st.il_count; ++j) {
+                        const int il_cur = st.il_begin + j;
+                        const int il_ref = j;
+                        const bool g_cur = (il_cur == n_layer - 1) || ((il_cur + 1) % sf == 0);
+                        const bool g_ref = (il_ref == n_layer - 1) || ((il_ref + 1) % sf == 0);
+                        if (g_cur != g_ref) {
+                            same_mask_pattern = false;
+                            break;
+                        }
+                    }
+                    if (same_mask_pattern) {
+                        return sess.sched_chunk.get();
+                    }
+                }
+                return sess.sched_tail.get();
+            case STEP_HEAD_FULL:
+            case STEP_HEAD_A:
+                return sess.sched_head_a.get();
+            case STEP_HEAD_B:
+                return sess.sched_head_b.get();
+        }
+        return sess.sched_stem.get();
+    };
+
+    // Предварительно резервируем общий compute buffer по уникальным планировщикам, чтобы в конвейере не было реаллокаций.
+    {
+        bool reserved_chunk = false;
+        bool reserved_tail  = false;
+        int sim_x = 0;
+        for (int i = 0; i < n_total_steps; ++i) {
+            ggml_backend_sched_t sc = sched_for_step(i);
+            bool need_reserve = true;
+            if (sc == sess.sched_chunk.get()) {
+                need_reserve = !reserved_chunk;
+                reserved_chunk = true;
+            } else if (sc == sess.sched_tail.get()) {
+                need_reserve = !reserved_tail;
+                reserved_tail = true;
+            }
+            if (need_reserve) {
+                ggml_cgraph * gf = build_step_graph(i, sim_x, gpu_fa);
+                if (!gf || !ggml_backend_sched_reserve(sc, gf)) {
+                    LOG_WRN("Glimmer vision: failed to reserve GPU compute buffer at step %d, falling back to CPU\n", i);
+                    return false;
+                }
+            }
+            if (steps[i].kind == STEP_STEM) {
+                sim_x = 0;
+            } else if (steps[i].kind == STEP_LAYERS) {
+                sim_x ^= 1;
+            }
+        }
+    }
+
+    // Заполняем входные пиксели, перестановки и маску окна на хосте и загружаем в state_buf.
+    {
+        const size_t n_pix = (size_t) nx * ny;
+        std::vector<float> inp_raw(n_pix * 3 * n_batch_cur);
+        for (int b = 0; b < n_batch_cur; ++b) {
+            const auto & buf = imgs.entries[b].get_ro_buf();
+            float * batch_entry = inp_raw.data() + (size_t) b * (3 * n_pix);
+            for (size_t p = 0; p < n_pix; ++p) {
+                batch_entry[            p] = buf[3 * p    ];
+                batch_entry[    n_pix + p] = buf[3 * p + 1];
+                batch_entry[2 * n_pix + p] = buf[3 * p + 2];
+            }
+        }
+        ggml_backend_tensor_set(inp_raw_gpu, inp_raw.data(), 0, ggml_nbytes(inp_raw_gpu));
+
+        const int pgrid  = (int) std::sqrt((double) model.position_embeddings->ne[1]);
+        const int win    = pgrid;
+        const int nwin_h = (grid_h + win - 1) / win;
+        const int nwin_w = (grid_w + win - 1) / win;
+        std::vector<int32_t> sp_perm;
+        sp_perm.reserve(n_tok);
+        std::vector<int> sp_slens;
+        for (int wy = 0; wy < nwin_h; ++wy) {
+            for (int wx = 0; wx < nwin_w; ++wx) {
+                int cnt = 0;
+                for (int hh = 0; hh < win; ++hh) {
+                    for (int ww = 0; ww < win; ++ww) {
+                        const int gy = wy * win + hh;
+                        const int gx = wx * win + ww;
+                        if (gy < grid_h && gx < grid_w) {
+                            sp_perm.push_back(gy * grid_w + gx);
+                            cnt++;
+                        }
+                    }
+                }
+                if (cnt > 0) {
+                    sp_slens.push_back(cnt);
+                }
+            }
+        }
+
+        std::vector<int32_t> rpos_w(n_tok), rpos_h(n_tok), inv_perm(n_tok);
+        for (int i = 0; i < n_tok; ++i) {
+            const int orig = sp_perm[i];
+            rpos_w[i]      = (orig % grid_w) + 1;
+            rpos_h[i]      = (orig / grid_w) + 1;
+            inv_perm[orig] = i;
+        }
+        ggml_backend_tensor_set(sp_perm_gpu,  sp_perm.data(),  0, ggml_nbytes(sp_perm_gpu));
+        ggml_backend_tensor_set(inv_perm_gpu, inv_perm.data(), 0, ggml_nbytes(inv_perm_gpu));
+        ggml_backend_tensor_set(pos_w_gpu,    rpos_w.data(),   0, ggml_nbytes(pos_w_gpu));
+        ggml_backend_tensor_set(pos_h_gpu,    rpos_h.data(),   0, ggml_nbytes(pos_h_gpu));
+
+        std::vector<float> sp_mask((size_t) n_tok * n_tok, -INFINITY);
+        {
+            int off = 0;
+            for (int s : sp_slens) {
+                for (int a = 0; a < s; ++a) {
+                    for (int b = 0; b < s; ++b) {
+                        sp_mask[(size_t) (off + a) * n_tok + (off + b)] = 0.0f;
+                    }
+                }
+                off += s;
+            }
+        }
+        if (sp_mask_gpu->type == GGML_TYPE_F16) {
+            std::vector<ggml_fp16_t> sp_mask_f16(sp_mask.size());
+            ggml_fp32_to_fp16_row(sp_mask.data(), sp_mask_f16.data(), sp_mask.size());
+            ggml_backend_tensor_set(sp_mask_gpu, sp_mask_f16.data(), 0, ggml_nbytes(sp_mask_gpu));
+        } else {
+            ggml_backend_tensor_set(sp_mask_gpu, sp_mask.data(), 0, ggml_nbytes(sp_mask_gpu));
+        }
+
+        std::vector<int32_t> dsp;
+        dsp.reserve((size_t) n_pooled);
+        for (int oy = 0; oy < pooled_h / ds; ++oy) {
+            for (int ox = 0; ox < pooled_w / ds; ++ox) {
+                for (int ry = 0; ry < ds; ++ry) {
+                    for (int rx = 0; rx < ds; ++rx) {
+                        dsp.push_back((oy * ds + ry) * pooled_w + (ox * ds + rx));
+                    }
+                }
+            }
+        }
+        ggml_backend_tensor_set(ds_perm_gpu, dsp.data(), 0, ggml_nbytes(ds_perm_gpu));
+    }
+
+    int cur_x = 0;
+    ggml_tensor * final_embeddings = nullptr;
+    std::vector<uint8_t> zero_pad(max_pad_bytes, 0);
+
+    // Все передачи весов из read-only MapViewOfFile и вычисления чанков ставятся подряд в один CUDA-стрим:
+    // GPU выполняет их строго в порядке очереди без промежуточных синхронизаций с хостом.
+    for (int i = 0; i < n_total_steps; ++i) {
+        const step_desc & st = steps[i];
+        for (const auto & item : st.copies) {
+            ggml_backend_tensor_set_async(sess.compute_backend.get(), item.dst_tensor, item.src_ptr, 0, item.nbytes);
+            if (item.pad_bytes > 0) {
+                ggml_backend_tensor_set_async(sess.compute_backend.get(), slot_flat_gpu, zero_pad.data(), item.pad_offset, item.pad_bytes);
+            }
+        }
+
+        ggml_backend_sched_t sc = sched_for_step(i);
+        ggml_backend_sched_reset(sc);
+        ggml_cgraph * gf = build_step_graph(i, cur_x, gpu_fa);
+        if (!gf) {
+            return false;
+        }
+        if (i == n_total_steps - 1) {
+            final_embeddings = ggml_graph_node(gf, -1);
+        }
+        if (!ggml_backend_sched_alloc_graph(sc, gf)) {
+            LOG_WRN("Glimmer vision: failed to allocate step %d on GPU, falling back to CPU\n", i);
+            return false;
+        }
+        if (ggml_backend_sched_graph_compute_async(sc, gf) != GGML_STATUS_SUCCESS) {
+            LOG_WRN("Glimmer vision: GPU compute failed at step %d, falling back to CPU\n", i);
+            return false;
+        }
+
+        if (st.kind == STEP_STEM) {
+            cur_x = 0;
+        } else if (st.kind == STEP_LAYERS) {
+            cur_x ^= 1;
+        }
+    }
+
+    if (!final_embeddings) {
+        return false;
+    }
+
+    const int n_tokens_out = (int) final_embeddings->ne[1];
+    const int expected_n_tokens_out = model.n_output_tokens(&imgs.entries[0], imgs.is_video);
+    if (n_tokens_out != expected_n_tokens_out) {
+        LOG_ERR("%s: expected output %d tokens, got %d\n", __func__, expected_n_tokens_out, n_tokens_out);
+        return false;
+    }
+
+    auto & out_batch_embd = *params->out_embd;
+    if (!out_batch_embd.empty()) {
+        if (out_batch_embd.size() != (size_t) ggml_nelements(final_embeddings)) {
+            LOG_ERR("%s: output buffer has %zu elements but expected %zu\n",
+                    __func__, out_batch_embd.size(), (size_t) ggml_nelements(final_embeddings));
+            return false;
+        }
+        ggml_backend_tensor_get_async(sess.compute_backend.get(), final_embeddings, out_batch_embd.data(), 0, ggml_nbytes(final_embeddings));
+    }
+
+    ggml_backend_synchronize(sess.compute_backend.get());
+
+    const size_t compute_buf_sz = ggml_backend_sched_get_buffer_size(sess.sched_stem.get(), sess.compute_backend.get());
+    const size_t state_buf_sz   = ggml_backend_buffer_get_size(sess.state_buf.get());
+    LOG_DBG("Glimmer vision: encoded on ephemeral %s (chunk=%d layers, transient=%.1f MiB, persistent=0.0 MiB)\n",
+            ggml_backend_dev_name(gpu_dev), chosen_k,
+            double(max_slot_bytes + state_buf_sz + compute_buf_sz) / (1024.0 * 1024.0));
+    return true;
+}
+
 bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
     const mtmd_image_f32_batch & imgs = *params->imgs;
     int n_batch_cur = imgs.entries.size();
@@ -1141,6 +1997,10 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
     if (!support_batch && n_batch_cur > model.n_temporal_merge()) {
         LOG_ERR("%s: batch size %d exceeds maximum supported batch/temporal-merge size %d\n", __func__, n_batch_cur, model.n_temporal_merge());
         return false;
+    }
+
+    if (try_encode_glimmer_ephemeral_gpu(params)) {
+        return true;
     }
 
     // if buffers are not allocated, we need to do a warmup run to allocate them

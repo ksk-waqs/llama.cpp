@@ -50,6 +50,8 @@ struct mtmd_backends {
     // reallocations of a graph with the same size as the previous one, the GGML_SCHED_NO_REALLOC builds abort on them
     int32_t n_reallocs_unexpected = 0;
 
+    bool has_cb_eval = false;
+
     // shapes of the last allocated graph, see alloc_graph()
     uint64_t last_graph_sig = 0;
 
@@ -269,4 +271,7 @@ private:
     // each step is reserved with reserve_step(), so that no encode() needs a bigger compute buffer than the warmup
     void warmup_steps();
     void reserve_step(const mtmd_image_f32_batch & imgs, const mtmd_subctx_encode_params & params);
+
+    bool can_use_glimmer_ephemeral_gpu() const;
+    bool try_encode_glimmer_ephemeral_gpu(mtmd_subctx_encode_params * params);
 };

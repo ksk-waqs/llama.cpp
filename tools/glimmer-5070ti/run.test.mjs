@@ -397,12 +397,18 @@ test('результат выше порога требует полной се�
         p => p.median.decodeTps = 200,
         p => p.samples[0].metrics.after.rounds = p.samples[0].rounds = 205,
         p => p.samples[0].metrics.after.proposed = p.samples[0].proposed = 1449 + 1,
-        p => p.samples[0].metrics.after.proposed = p.samples[0].proposed = 1449 - 22,
+        p => p.samples[0].metrics.after.proposed = p.samples[0].proposed = 207 - 1,
     ]) {
         const trial = result('prefetch', 3, 103);
         mutate(trial.report.profiles.long);
         assert.throws(() => verdict(trial, gpu), /confirmation/);
     }
+    const treeTrial = result('glimmer', 3, 148);
+    treeTrial.report.context = treeTrial.settings.context;
+    for (const s of treeTrial.report.profiles.long.samples) {
+        s.metrics.after.proposed = s.proposed = s.rounds * 6;
+    }
+    assert.equal(verdict(treeTrial, gpu).speedGoal, true);
     const trial = result('prefetch', 3, 103);
     trial.profile = 'prefetch';
     delete trial.settings;

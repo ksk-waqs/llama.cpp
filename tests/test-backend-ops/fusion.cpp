@@ -341,11 +341,13 @@ struct test_rms_norm_mul_rope : public test_case {
     }
 };
 
-// GGML_OP_SCALE + GGML_UNARY_OP_TANH + GGML_OP_SCALE
+// [GGML_OP_SCALE +] GGML_OP_SCALE + GGML_UNARY_OP_TANH + GGML_OP_SCALE
 struct test_softcap : public test_case {
     const ggml_type type;
     const std::array<int64_t, 4> ne;
     float softcap;
+    float pre_scale;
+    bool  from_compute;
 
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
@@ -355,13 +357,15 @@ struct test_softcap : public test_case {
     bool run_whole_graph() override { return true; }
 
     std::string vars() override {
-        return VARS_TO_STR3(type, ne, softcap);
+        return VARS_TO_STR5(type, ne, softcap, pre_scale, from_compute);
     }
 
     test_softcap(ggml_type type = GGML_TYPE_F32,
             std::array<int64_t, 4> ne = {10, 10, 10, 10},
-            float softcap = 30.0f)
-        : type(type), ne(ne), softcap(softcap) {}
+            float softcap = 30.0f,
+            float pre_scale = 0.0f,
+            bool  from_compute = false)
+        : type(type), ne(ne), softcap(softcap), pre_scale(pre_scale), from_compute(from_compute) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * a = ggml_new_tensor(ctx, type, 4, ne.data());
@@ -369,10 +373,93 @@ struct test_softcap : public test_case {
         ggml_set_param(a);
         ggml_set_name(a, "a");
 
-        ggml_tensor * out = ggml_scale(ctx, ggml_tanh(ctx, ggml_scale(ctx, a, 1.0f / softcap)), softcap);
+        ggml_tensor * cur = from_compute ? ggml_rms_norm(ctx, a, 1e-5f) : a;
+        if (pre_scale != 0.0f) {
+            cur = ggml_scale(ctx, cur, pre_scale);
+        }
+        ggml_tensor * out = ggml_scale(ctx, ggml_tanh(ctx, ggml_scale(ctx, cur, 1.0f / softcap)), softcap);
         ggml_set_name(out, "out");
 
         return out;
+    }
+};
+
+// DFlash-2 dynamic grouped causal 1D convolution (build_dflash2_conv)
+struct test_dflash2_conv : public test_case {
+    const int64_t hidden_size;
+    const int64_t group_size;
+    const int64_t kernel_size;
+    const int64_t block_size;
+    const int64_t n_blocks;
+    const int     side;
+    const bool    from_compute;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "DFLASH2_CONV";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    std::string vars() override {
+        return VARS_TO_STR7(hidden_size, group_size, kernel_size, block_size, n_blocks, side, from_compute);
+    }
+
+    test_dflash2_conv(int64_t hidden_size, int64_t group_size, int64_t kernel_size,
+                      int64_t block_size, int64_t n_blocks, int side, bool from_compute = true)
+        : hidden_size(hidden_size), group_size(group_size), kernel_size(kernel_size),
+          block_size(block_size), n_blocks(n_blocks), side(side), from_compute(from_compute) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx0) override {
+        const int64_t n_tokens = block_size * n_blocks;
+        const int64_t n_groups = hidden_size / group_size;
+
+        ggml_tensor * inp_h = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, hidden_size, n_tokens);
+        ggml_tensor * inp_d = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_groups * kernel_size * 2, n_tokens);
+        ggml_tensor * base  = ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, hidden_size, kernel_size, 2);
+        ggml_set_name(inp_h, "inp_h");
+        ggml_set_name(inp_d, "inp_d");
+        ggml_set_name(base,  "base");
+
+        ggml_tensor * hidden  = from_compute ? ggml_rms_norm(ctx0, inp_h, 1e-5f) : inp_h;
+        ggml_tensor * dynamic = from_compute ? ggml_scale(ctx0, inp_d, 0.5f)     : inp_d;
+
+        ggml_tensor * blocks = ggml_reshape_3d(ctx0, hidden, hidden_size, block_size, n_blocks);
+        ggml_tensor * coeffs = ggml_reshape_4d(ctx0, dynamic, n_groups, kernel_size, 2, n_tokens);
+        ggml_tensor * coeffs_side = ggml_view_3d(ctx0, coeffs, n_groups, kernel_size, n_tokens,
+                coeffs->nb[1], coeffs->nb[3], side * coeffs->nb[2]);
+
+        ggml_tensor * coeff_all = ggml_cont(ctx0, coeffs_side);
+        coeff_all = ggml_reshape_4d(ctx0, coeff_all, 1, n_groups, kernel_size, n_tokens);
+        coeff_all = ggml_repeat_4d(ctx0, coeff_all, group_size, n_groups, kernel_size, n_tokens);
+
+        ggml_tensor * base_side = ggml_reshape_4d(ctx0,
+                ggml_view_1d(ctx0, base, hidden_size * kernel_size, side * base->nb[2]),
+                group_size, n_groups, kernel_size, 1);
+
+        ggml_tensor * weight_all = ggml_add(ctx0, coeff_all, base_side);
+        const int64_t n_taps = std::min(kernel_size, block_size);
+
+        ggml_tensor * result = nullptr;
+        for (int64_t tap = 0; tap < n_taps; ++tap) {
+            ggml_tensor * values = blocks;
+            if (tap > 0) {
+                ggml_tensor * previous = ggml_view_3d(ctx0, blocks, hidden_size, block_size - tap, n_blocks,
+                        blocks->nb[1], blocks->nb[2], 0);
+                values = ggml_pad_ext(ctx0, previous, 0, 0, (int) tap, 0, 0, 0, 0, 0);
+            }
+            values = ggml_reshape_2d(ctx0, values, hidden_size, n_tokens);
+
+            ggml_tensor * weight = ggml_reshape_2d(ctx0,
+                    ggml_cont(ctx0, ggml_view_4d(ctx0, weight_all, group_size, n_groups, 1, n_tokens,
+                            weight_all->nb[1], weight_all->nb[2], weight_all->nb[3], tap * weight_all->nb[2])),
+                    hidden_size, n_tokens);
+
+            ggml_tensor * term = ggml_mul(ctx0, weight, values);
+            result = result ? ggml_add(ctx0, result, term) : term;
+        }
+        ggml_set_name(result, "out");
+        return result;
     }
 };
 
@@ -4319,6 +4406,20 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
         }
     } // view test
     test_cases.emplace_back(new test_softcap(GGML_TYPE_F32, {10, 10, 10, 10}, 50.0f));
+    test_cases.emplace_back(new test_softcap(GGML_TYPE_F32, {10, 10, 10, 10}, 30.0f, 0.57735026f, false));
+    test_cases.emplace_back(new test_softcap(GGML_TYPE_F32, {4096, 16, 1, 1}, 30.0f, 0.57735026f, true));
+
+    for (int side : { 0, 1 }) {
+        for (bool from_compute : { false, true }) {
+            for (int64_t block_size : { 1, 2, 4, 16 }) {
+                for (int64_t n_blocks : { 1, 2 }) {
+                    test_cases.emplace_back(new test_dflash2_conv(256, 64, 4, block_size, n_blocks, side, from_compute));
+                }
+            }
+        }
+        test_cases.emplace_back(new test_dflash2_conv(4096, 128, 4, 16, 1, side, true));
+        test_cases.emplace_back(new test_dflash2_conv(256,  64,  3, 5,  2, side, true));
+    }
 
     for (float eps : { 0.0f, 1e-6f, 1e-4f, 1e-1f, 10.f }) {
         for (uint32_t n : { 64, 1025 }) {
@@ -4766,6 +4867,10 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
     test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_Q8_0,   GGML_GLU_OP_SWIGLU_CLAMP, 150,  6912, 256, false, 1, 1, false, false, true, false, { 2, 3 }));
     test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_IQ4_XS, GGML_GLU_OP_SWIGLU,       150, 40960, 512, false, 1, 1, false, false, true, false, { 1, 1 }));
     test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_NVFP4,  GGML_GLU_OP_SWIGLU,       150,  6912, 256, false, 1, 1, false, false, true, true,  { 2, 3 }));
+    // Muse-Glimmer-1.5-30B speculative verify FFN shape (16 tokens x 19968 rows x 4096 K) across IQ1_M, IQ3_XXS and NVFP4
+    test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_IQ1_M,   GGML_GLU_OP_SWIGLU,        16, 19968, 4096, false, 1, 1, false, false, true, false, { 1, 1 }));
+    test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_IQ3_XXS, GGML_GLU_OP_SWIGLU,        16, 19968, 4096, false, 1, 1, false, false, true, false, { 1, 1 }));
+    test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_NVFP4,   GGML_GLU_OP_SWIGLU,        16, 19968, 4096, false, 1, 1, false, false, true, false, { 1, 1 }));
     // NVFP4 weight scale without gate/up: MMQ applies it in the write-back, the trailing bias add stays a separate node
     test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_NVFP4,  GGML_GLU_OP_SWIGLU,       150,  2560, 256, false, 1, 1, false, false, false, true, { 1, 1 }));
     test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_NVFP4,  GGML_GLU_OP_SWIGLU,       150,  2560, 256, true, 16, 8, false, false, false, true));
@@ -5040,4 +5145,10 @@ void add_perf_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
         test_cases.emplace_back(new test_l2_norm_batch(GGML_TYPE_F32, { n, 16, 16, 1 }, 2, 1e-12f, true));
         test_cases.emplace_back(new test_l2_norm_batch(GGML_TYPE_F32, { n, 16, 16, 1 }, 4, 1e-12f, true));
     }
+
+    // Muse-Glimmer-1.5-30B + DFlash-2 speculative round shapes
+    test_cases.emplace_back(new test_dflash2_conv(4096, 128, 4, 16, 1, 0, false));
+    test_cases.emplace_back(new test_softcap(GGML_TYPE_F32, { 202048, 16, 1, 1 }, 30.0f, 0.57735026f, false));
+    test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_IQ1_M,   GGML_GLU_OP_SWIGLU, 16, 19968, 4096, false, 1, 1, false, false, true, false, { 1, 1 }));
+    test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_IQ3_XXS, GGML_GLU_OP_SWIGLU, 16, 19968, 4096, false, 1, 1, false, false, true, false, { 1, 1 }));
 }

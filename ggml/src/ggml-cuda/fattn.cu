@@ -618,29 +618,41 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_head_size(ggml_backend_cuda_
 
     switch (Q->ne[0]) {
         case 40:
-            GGML_ASSERT(V->ne[0] == 40);
-            ggml_cuda_flash_attn_ext_mma_f16_switch_ncols2< 40,  40, type_K, type_V>(ctx, dst);
-            break;
+            if constexpr (type_K == GGML_TYPE_F16 && type_V == GGML_TYPE_F16) {
+                GGML_ASSERT(V->ne[0] == 40);
+                ggml_cuda_flash_attn_ext_mma_f16_switch_ncols2< 40,  40, type_K, type_V>(ctx, dst);
+                break;
+            }
+            GGML_ABORT("fatal error");
         case 64:
             GGML_ASSERT(V->ne[0] == 64);
             ggml_cuda_flash_attn_ext_mma_f16_switch_ncols2< 64,  64, type_K, type_V>(ctx, dst);
             break;
         case 72:
-            GGML_ASSERT(V->ne[0] == 72);
-            ggml_cuda_flash_attn_ext_mma_f16_switch_ncols2< 72,  72, type_K, type_V>(ctx, dst);
-            break;
+            if constexpr (type_K == GGML_TYPE_F16 && type_V == GGML_TYPE_F16) {
+                GGML_ASSERT(V->ne[0] == 72);
+                ggml_cuda_flash_attn_ext_mma_f16_switch_ncols2< 72,  72, type_K, type_V>(ctx, dst);
+                break;
+            }
+            GGML_ABORT("fatal error");
         case 80:
-            GGML_ASSERT(V->ne[0] == 80);
-            ggml_cuda_flash_attn_ext_mma_f16_switch_ncols2< 80,  80, type_K, type_V>(ctx, dst);
-            break;
+            if constexpr (type_K == GGML_TYPE_F16 && type_V == GGML_TYPE_F16) {
+                GGML_ASSERT(V->ne[0] == 80);
+                ggml_cuda_flash_attn_ext_mma_f16_switch_ncols2< 80,  80, type_K, type_V>(ctx, dst);
+                break;
+            }
+            GGML_ABORT("fatal error");
         case 96:
             GGML_ASSERT(V->ne[0] == 96);
             ggml_cuda_flash_attn_ext_mma_f16_switch_ncols2< 96,  96, type_K, type_V>(ctx, dst);
             break;
         case 112:
-            GGML_ASSERT(V->ne[0] == 112);
-            ggml_cuda_flash_attn_ext_mma_f16_switch_ncols2<112, 112, type_K, type_V>(ctx, dst);
-            break;
+            if constexpr (type_K == GGML_TYPE_F16 && type_V == GGML_TYPE_F16) {
+                GGML_ASSERT(V->ne[0] == 112);
+                ggml_cuda_flash_attn_ext_mma_f16_switch_ncols2<112, 112, type_K, type_V>(ctx, dst);
+                break;
+            }
+            GGML_ABORT("fatal error");
         case 128:
             GGML_ASSERT(V->ne[0] == 128);
             ggml_cuda_flash_attn_ext_mma_f16_switch_ncols2<128, 128, type_K, type_V>(ctx, dst);
@@ -686,6 +698,9 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_head_size(ggml_backend_cuda_
             ggml_cuda_flash_attn_ext_mma_f16_switch_ncols2<512, 512, type_K, type_V>(ctx, dst);
             break;
         case 576: {
+            if constexpr (type_K != GGML_TYPE_F16 || type_V != GGML_TYPE_F16) {
+                GGML_ABORT("fatal error");
+            } else {
             // For Deepseek, go straight to the ncols1 switch to avoid compiling unnecessary kernels.
             GGML_ASSERT(V->ne[0] == 512);
             float max_bias = 0.0f;
@@ -742,10 +757,39 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_head_size(ggml_backend_cuda_
             } else {
                 ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1<576, 512,  4, type_K, type_V>(ctx, dst);
             }
+            }
         } break;
         default:
             GGML_ABORT("fatal error");
     }
+}
+
+static bool ggml_cuda_flash_attn_ext_mma_f16_can_use_quant(const ggml_tensor * dst) {
+    static const bool disable = getenv("GGML_CUDA_FA_NO_MMA_QUANT") != nullptr;
+    if (disable) {
+        return false;
+    }
+    const ggml_tensor * K = dst->src[1];
+    const ggml_tensor * V = dst->src[2];
+    if (K->type != V->type || K->ne[0] % 32 != 0 || V->ne[0] % 32 != 0 || K->ne[0] == 576) {
+        return false;
+    }
+    const size_t ts = ggml_type_size(K->type);
+    if (K->nb[1] % ts != 0 || K->nb[2] % ts != 0 || K->nb[3] % ts != 0 ||
+        V->nb[1] % ts != 0 || V->nb[2] % ts != 0 || V->nb[3] % ts != 0) {
+        return false;
+    }
+    if constexpr (GGML_CUDA_FA_Q4_0_Q4_0) {
+        if (K->type == GGML_TYPE_Q4_0) {
+            return true;
+        }
+    }
+    if constexpr (GGML_CUDA_FA_Q8_0_Q8_0) {
+        if (K->type == GGML_TYPE_Q8_0) {
+            return true;
+        }
+    }
+    return false;
 }
 
 static void ggml_cuda_flash_attn_ext_mma_f16(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
@@ -756,6 +800,21 @@ static void ggml_cuda_flash_attn_ext_mma_f16(ggml_backend_cuda_context & ctx, gg
         if (K->type == GGML_TYPE_F16 && V->type == GGML_TYPE_F16) {
             ggml_cuda_flash_attn_ext_mma_f16_switch_head_size<GGML_TYPE_F16, GGML_TYPE_F16>(ctx, dst);
             return;
+        }
+    }
+
+    if (ggml_cuda_flash_attn_ext_mma_f16_can_use_quant(dst)) {
+        if constexpr (GGML_CUDA_FA_Q4_0_Q4_0) {
+            if (K->type == GGML_TYPE_Q4_0) {
+                ggml_cuda_flash_attn_ext_mma_f16_switch_head_size<GGML_TYPE_Q4_0, GGML_TYPE_Q4_0>(ctx, dst);
+                return;
+            }
+        }
+        if constexpr (GGML_CUDA_FA_Q8_0_Q8_0) {
+            if (K->type == GGML_TYPE_Q8_0) {
+                ggml_cuda_flash_attn_ext_mma_f16_switch_head_size<GGML_TYPE_Q8_0, GGML_TYPE_Q8_0>(ctx, dst);
+                return;
+            }
         }
     }
 
@@ -1203,8 +1262,8 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
             need_f16_V = need_f16_K;
             break;
         case BEST_FATTN_KERNEL_MMA_F16:
-            need_f16_K = true;
-            need_f16_V = true;
+            need_f16_K = !ggml_cuda_flash_attn_ext_mma_f16_can_use_quant(dst);
+            need_f16_V = need_f16_K;
             break;
         case BEST_FATTN_KERNEL_VEC: {
             const bool f16_fallback = ggml_cuda_get_fattn_vec_case(Q->ne[0], K->type, V->type) == nullptr;

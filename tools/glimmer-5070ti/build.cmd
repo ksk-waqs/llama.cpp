@@ -48,9 +48,12 @@ rem В русской консоли CMake и Ninja должны одинако�
 for /f "tokens=2 delims=:" %%C in ('chcp') do set "BUILD_CP=%%C"
 if defined BUILD_CP chcp 65001 >nul || goto fail
 
+set "CUDA_CMAKE=%CUDA_PATH:\=/%"
+set "NVCC_CMAKE=%NVCC:\=/%"
+
 cmake.exe -S . -B build-glimmer -G "%GEN%" ^
     -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=cl.exe -DCMAKE_CXX_COMPILER=cl.exe ^
-    "-DCUDAToolkit_ROOT=%CUDA_PATH%" "-DCMAKE_CUDA_COMPILER=%NVCC%" ^
+    "-DCUDAToolkit_ROOT=%CUDA_CMAKE%" "-DCMAKE_CUDA_COMPILER=%NVCC_CMAKE%" ^
     -DCMAKE_CUDA_ARCHITECTURES=120a-real -DGGML_CUDA=ON ^
     -DGGML_CUDA_GRAPHS=ON -DGGML_CUDA_FA=ON -DGGML_CUDA_NCCL=OFF ^
     -DGGML_CCACHE=OFF -DGGML_BACKEND_DL=OFF -DGGML_NATIVE=ON ^

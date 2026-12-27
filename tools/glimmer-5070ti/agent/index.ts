@@ -4,11 +4,11 @@ import { resolve } from 'node:path';
 import { getApiProvider, lazyStream, Type } from '@earendil-works/pi-ai';
 import { discoverChecks, editor, isInside, script } from './checks.mjs';
 import { compactSkills, instruct, local, preferences, preserveQwenPrefix, project, rememberQwenSession } from './context.mjs';
-import { buildRepoMap, compactCommandOutput, jitHintForFile, lookupApi, projectBrief, quickLintFile } from './knowledge.mjs';
+import { buildRepoMap, compactCommandOutput, inspectBinary, isBinaryArtifactPath, jitHintForFile, lookupApi, projectBrief, quickLintFile } from './knowledge.mjs';
 import { begin, decide, record, repair, repairPrompt, restore, reviewing, startCall, type } from './task.mjs';
 import { verified } from './stream.mjs';
 
-const KNOWLEDGE_TOOLS = ['repo_map', 'api_lookup'];
+const KNOWLEDGE_TOOLS = ['repo_map', 'api_lookup', 'binary_inspect'];
 
 function safePriorSample(cwd, relPath) {
     if (!cwd || typeof relPath !== 'string' || !relPath || !isInside(cwd, relPath)) return '';
@@ -86,6 +86,24 @@ export default function glimmer(pi) {
             annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
             async execute(_id, params, _signal, _onUpdate, ctx) {
                 const text = lookupApi(ctx?.cwd || directory || process.cwd(), params);
+                return { content: [{ type: 'text', text }] };
+            },
+        });
+
+        pi.registerTool({
+            name: 'binary_inspect',
+            label: 'Binary Inspect',
+            description: 'Безопасно исследует бинарные и упакованные артефакты (.exe, .dll, .sys, .so, .dylib, .asar, .wasm, .apk, .jar, .dmp и др.) без чтения сырых байтов в контекст: быстрый паспорт заголовков/секций/импортов/экспортов/строк, список функций и точечная декомпиляция или дизассемблирование через REA (Ghidra) с компактной выжимкой.',
+            promptSnippet: 'Паспорт бинарников (PE/ELF/Mach-O/.NET/ASAR/WASM/ZIP), символы, строки и декомпиляция функций через REA/Ghidra',
+            parameters: Type.Object({
+                path: Type.String({ description: 'Путь к бинарному или упакованному файлу относительно проекта или абсолютный путь.' }),
+                action: Type.Optional(Type.String({ description: 'Режим: "overview" (по умолчанию — формат, архитектура, секции, импорты/экспорты, строки), "symbols" (список/поиск функций), "decompile" (псевдокод функции через REA/Ghidra), "disasm" (инструкции функции), "strings" (поиск строк), "xrefs" (ссылки на адрес/символ).' })),
+                target: Type.Optional(Type.String({ description: 'Имя функции/символа, адрес 0x... (обязателен для decompile/disasm/xrefs) или подстрока фильтра (для symbols/strings).' })),
+            }),
+            defaultActive: false,
+            annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
+            async execute(_id, params, signal, _onUpdate, ctx) {
+                const text = await inspectBinary(ctx?.cwd || directory || process.cwd(), params, { signal });
                 return { content: [{ type: 'text', text }] };
             },
         });
@@ -203,9 +221,29 @@ export default function glimmer(pi) {
             return;
         }
 
-        if (event.isError) return;
+        if (event.toolName === 'binary_inspect') {
+            seenJitHints.add('binary-re');
+            return;
+        }
         const targetPath = typeof event.input?.path === 'string' ? event.input.path : '';
         if (!targetPath || !directory) return;
+
+        if (event.isError) {
+            if (event.toolName === 'read' && isBinaryArtifactPath(targetPath)) {
+                const hint = jitHintForFile(directory, targetPath, seenJitHints);
+                if (hint) {
+                    const nextContent = event.content.map(item => ({ ...item }));
+                    const lastIdx = nextContent.length - 1;
+                    if (lastIdx >= 0 && nextContent[lastIdx].type === 'text') {
+                        nextContent[lastIdx] = { ...nextContent[lastIdx], text: nextContent[lastIdx].text + '\n\n' + hint };
+                    } else {
+                        nextContent.push({ type: 'text', text: hint });
+                    }
+                    return { content: nextContent, ...keepStructured };
+                }
+            }
+            return;
+        }
 
         const notes = [];
         if (event.toolName === 'read' || editor(event.toolName)) {

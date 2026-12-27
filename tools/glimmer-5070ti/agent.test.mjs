@@ -6,7 +6,8 @@ import { deflateRawSync } from 'node:zlib';
 import test from 'node:test';
 import { checkResult, codeFile, commandInfo, commandList, discoverChecks, fingerprint, harmless, requestedCommands } from './agent/checks.mjs';
 import { compactSkills, instruct, local, preferences, preserveQwenPrefix, project, rememberQwenSession } from './agent/context.mjs';
-import { buildRepoMap, clearKnowledgeCache, compactCommandOutput, detectProjectStack, filterSkillsForProject, jitHintForFile, lookupApi, projectBrief, quickLintFile } from './agent/knowledge.mjs';
+import { buildRepoMap, clearKnowledgeCache, compactCommandOutput, detectProjectStack, filterSkillsForProject, inspectBinary, isBinaryArtifactPath, jitHintForFile, lookupApi, projectBrief, quickLintFile } from './agent/knowledge.mjs';
+import { resolveReaCli } from './agent/re.mjs';
 import { begin, decide, record, repair, repairPrompt, restore, reviewing, startCall, type } from './agent/task.mjs';
 import { verified } from './agent/stream.mjs';
 
@@ -1363,4 +1364,448 @@ test('Нечитаемый Cargo.lock, отсутствующий крейт и�
         assert.match(result, /Cargo\.lock/);
         assert.doesNotMatch(result, /registryCopy/);
     }
+});
+
+// ─── Инспекция бинарных артефактов и интеграция с REA (P1.3) ──────────────────
+
+function buildMiniPe64Dll() {
+    const buf = Buffer.alloc(0x600);
+    buf.writeUInt16LE(0x5a4d, 0x00); // MZ
+    buf.writeUInt32LE(0x80, 0x3c); // e_lfanew
+    buf.writeUInt32LE(0x00004550, 0x80); // PE\0\0
+
+    // COFF File Header (0x84)
+    buf.writeUInt16LE(0x8664, 0x84); // AMD64
+    buf.writeUInt16LE(2, 0x86); // NumberOfSections
+    buf.writeUInt32LE(0x65900000, 0x88); // TimeDateStamp
+    buf.writeUInt16LE(0xf0, 0x94); // SizeOfOptionalHeader
+    buf.writeUInt16LE(0x2022, 0x96); // EXECUTABLE_IMAGE | LARGE_ADDRESS_AWARE | DLL
+
+    // Optional Header PE32+ (0x98)
+    const opt = 0x98;
+    buf.writeUInt16LE(0x020b, opt + 0); // PE32+
+    buf.writeUInt8(14, opt + 2);
+    buf.writeUInt32LE(0x200, opt + 4); // SizeOfCode
+    buf.writeUInt32LE(0x200, opt + 8); // SizeOfInitializedData
+    buf.writeUInt32LE(0x1000, opt + 16); // AddressOfEntryPoint
+    buf.writeUInt32LE(0x1000, opt + 20); // BaseOfCode
+    buf.writeBigUInt64LE(0x180000000n, opt + 24); // ImageBase
+    buf.writeUInt32LE(0x1000, opt + 32); // SectionAlignment
+    buf.writeUInt32LE(0x200, opt + 36); // FileAlignment
+    buf.writeUInt16LE(6, opt + 40);
+    buf.writeUInt16LE(6, opt + 48);
+    buf.writeUInt32LE(0x3000, opt + 56); // SizeOfImage
+    buf.writeUInt32LE(0x200, opt + 60); // SizeOfHeaders
+    buf.writeUInt16LE(3, opt + 68); // Windows CUI
+    buf.writeUInt16LE(0x0160, opt + 70); // HIGH_ENTROPY_VA | DYNAMIC_BASE | NX_COMPAT
+    buf.writeBigUInt64LE(0x100000n, opt + 72);
+    buf.writeBigUInt64LE(0x1000n, opt + 80);
+    buf.writeBigUInt64LE(0x100000n, opt + 88);
+    buf.writeBigUInt64LE(0x1000n, opt + 96);
+    buf.writeUInt32LE(16, opt + 108); // NumberOfRvaAndSizes
+
+    // Data Directories (opt + 112 = 0x108)
+    buf.writeUInt32LE(0x2000, opt + 112); // Export RVA
+    buf.writeUInt32LE(0x70, opt + 116); // Export Size
+    buf.writeUInt32LE(0x2080, opt + 120); // Import RVA
+    buf.writeUInt32LE(40, opt + 124); // Import Size
+    buf.writeUInt32LE(0x20c0, opt + 112 + 12 * 8); // IAT RVA
+    buf.writeUInt32LE(16, opt + 112 + 12 * 8 + 4); // IAT Size
+
+    // Section 0: .text (0x188)
+    buf.write('.text', 0x188, 'ascii');
+    buf.writeUInt32LE(0x40, 0x188 + 8);
+    buf.writeUInt32LE(0x1000, 0x188 + 12);
+    buf.writeUInt32LE(0x200, 0x188 + 16);
+    buf.writeUInt32LE(0x200, 0x188 + 20);
+    buf.writeUInt32LE(0x60000020, 0x188 + 36);
+
+    // Section 1: .rdata (0x1b0)
+    buf.write('.rdata', 0x1b0, 'ascii');
+    buf.writeUInt32LE(0x180, 0x1b0 + 8);
+    buf.writeUInt32LE(0x2000, 0x1b0 + 12);
+    buf.writeUInt32LE(0x200, 0x1b0 + 16);
+    buf.writeUInt32LE(0x400, 0x1b0 + 20);
+    buf.writeUInt32LE(0x40000040, 0x1b0 + 36);
+
+    // .text @ file 0x200 (RVA 0x1000)
+    Buffer.from([0xb8, 0x01, 0x00, 0x00, 0x00, 0xc3]).copy(buf, 0x200); // DllMain: mov eax, 1; ret
+    // RVA 0x1010: int glimmer_calc(int a, int b) => a > 10 ? a + b * 7 : b - 3
+    Buffer.from([
+        0x44, 0x8d, 0x04, 0xd1, // lea r8d, [rcx + rdx*8]
+        0x41, 0x29, 0xd0,       // sub r8d, edx
+        0x8d, 0x42, 0xfd,       // lea eax, [rdx - 3]
+        0x83, 0xf9, 0x0b,       // cmp ecx, 11
+        0x41, 0x0f, 0x4d, 0xc0, // cmovge eax, r8d
+        0xc3,                   // ret
+    ]).copy(buf, 0x210);
+    // RVA 0x1028: const char* glimmer_banner() => &GLIMMER_REA_PROBE_V1 (RVA 0x2120)
+    Buffer.from([0x48, 0x8d, 0x05, 0xf1, 0x10, 0x00, 0x00, 0xc3]).copy(buf, 0x228);
+
+    // .rdata @ file 0x400 (RVA 0x2000)
+    buf.writeUInt32LE(0x2040, 0x400 + 12); // Name RVA
+    buf.writeUInt32LE(1, 0x400 + 16); // Base
+    buf.writeUInt32LE(2, 0x400 + 20); // NumberOfFunctions
+    buf.writeUInt32LE(2, 0x400 + 24); // NumberOfNames
+    buf.writeUInt32LE(0x2028, 0x400 + 28); // AddressOfFunctions
+    buf.writeUInt32LE(0x2030, 0x400 + 32); // AddressOfNames
+    buf.writeUInt32LE(0x2038, 0x400 + 36); // AddressOfNameOrdinals
+    buf.writeUInt32LE(0x1028, 0x428); // func[0] = glimmer_banner
+    buf.writeUInt32LE(0x1010, 0x42c); // func[1] = glimmer_calc
+    buf.writeUInt32LE(0x204f, 0x430); // name[0]
+    buf.writeUInt32LE(0x205e, 0x434); // name[1]
+    buf.writeUInt16LE(0, 0x438);
+    buf.writeUInt16LE(1, 0x43a);
+    buf.write('tiny_probe.dll\0', 0x440, 'ascii');
+    buf.write('glimmer_banner\0', 0x44f, 'ascii');
+    buf.write('glimmer_calc\0', 0x45e, 'ascii');
+
+    // Import Descriptor @ RVA 0x2080 (file 0x480)
+    buf.writeUInt32LE(0x20b0, 0x480 + 0); // OriginalFirstThunk
+    buf.writeUInt32LE(0x20d0, 0x480 + 12); // Name RVA
+    buf.writeUInt32LE(0x20c0, 0x480 + 16); // FirstThunk
+    buf.writeBigUInt64LE(0x20e0n, 0x4b0); // ILT[0]
+    buf.writeBigUInt64LE(0x20e0n, 0x4c0); // IAT[0]
+    buf.write('KERNEL32.dll\0', 0x4d0, 'ascii');
+    buf.writeUInt16LE(0, 0x4e0);
+    buf.write('GetLastError\0', 0x4e2, 'ascii');
+
+    buf.write('GLIMMER_REA_PROBE_V1\0', 0x520, 'ascii');
+    Buffer.from('GlimmerWideTokenReady\0', 'utf16le').copy(buf, 0x540);
+    return buf;
+}
+
+function buildMiniElf64So() {
+    const buf = Buffer.alloc(0x340);
+    Buffer.from([0x7f, 0x45, 0x4c, 0x46, 2, 1, 1, 0]).copy(buf, 0);
+    buf.writeUInt16LE(3, 16); // ET_DYN
+    buf.writeUInt16LE(62, 18); // EM_X86_64
+    buf.writeUInt32LE(1, 20);
+    buf.writeBigUInt64LE(0x1000n, 24); // e_entry
+    buf.writeBigUInt64LE(0x200n, 40); // e_shoff
+    buf.writeUInt16LE(64, 52); // e_ehsize
+    buf.writeUInt16LE(64, 58); // e_shentsize
+    buf.writeUInt16LE(5, 60); // e_shnum
+    buf.writeUInt16LE(1, 62); // e_shstrndx
+
+    const shstr = '\0.shstrtab\0.text\0.dynstr\0.dynsym\0';
+    buf.write(shstr, 0x40, 'ascii');
+    Buffer.from([0x8d, 0x04, 0x37, 0xc3]).copy(buf, 0x80); // lea eax, [rdi+rsi]; ret
+    const dynstr = '\0elf_compute\0puts\0';
+    buf.write(dynstr, 0x90, 'ascii');
+
+    // .dynsym @ 0xc0 (3 * 24 = 72 bytes)
+    // [1] elf_compute (name offset 1, STB_GLOBAL|STT_FUNC = 0x12, shndx = 2, value = 0x1000)
+    buf.writeUInt32LE(1, 0xc0 + 24);
+    buf.writeUInt8(0x12, 0xc0 + 24 + 4);
+    buf.writeUInt16LE(2, 0xc0 + 24 + 6);
+    buf.writeBigUInt64LE(0x1000n, 0xc0 + 24 + 8);
+    // [2] puts (name offset 13, STB_GLOBAL|STT_FUNC = 0x12, shndx = 0 undefined)
+    buf.writeUInt32LE(13, 0xc0 + 48);
+    buf.writeUInt8(0x12, 0xc0 + 48 + 4);
+    buf.writeUInt16LE(0, 0xc0 + 48 + 6);
+
+    const writeSh = (idx, nameOff, shType, flags, addr, off, size, link = 0, entsize = 0) => {
+        const base = 0x200 + idx * 64;
+        buf.writeUInt32LE(nameOff, base + 0);
+        buf.writeUInt32LE(shType, base + 4);
+        buf.writeBigUInt64LE(BigInt(flags), base + 8);
+        buf.writeBigUInt64LE(BigInt(addr), base + 16);
+        buf.writeBigUInt64LE(BigInt(off), base + 24);
+        buf.writeBigUInt64LE(BigInt(size), base + 32);
+        buf.writeUInt32LE(link, base + 40);
+        buf.writeBigUInt64LE(BigInt(entsize), base + 56);
+    };
+    writeSh(1, 1, 3, 0, 0, 0x40, shstr.length);
+    writeSh(2, 11, 1, 0x6, 0x1000, 0x80, 4);
+    writeSh(3, 17, 3, 0x2, 0, 0x90, dynstr.length);
+    writeSh(4, 25, 11, 0x2, 0, 0xc0, 72, 3, 24);
+    return buf;
+}
+
+function buildMiniAsar() {
+    const pkg = Buffer.from(JSON.stringify({
+        name: 'glimmer-electron-demo',
+        version: '2.4.0',
+        main: 'dist/main.js',
+        dependencies: { electron: '35.0.0' },
+    }), 'utf8');
+    const mainJs = Buffer.from('const { app } = require("electron"); app.whenReady();\n', 'utf8');
+    const treeJson = JSON.stringify({
+        files: {
+            'package.json': { size: pkg.length, offset: '0' },
+            dist: { files: { 'main.js': { size: mainJs.length, offset: String(pkg.length) } } },
+            native: { files: { 'bridge.node': { size: 4096, unpacked: true } } },
+        },
+    });
+    const jsonBuf = Buffer.from(treeJson, 'utf8');
+    const padded = (jsonBuf.length + 3) & ~3;
+    const picklePayload = 4 + padded;
+    const hdr = Buffer.alloc(16 + padded);
+    hdr.writeUInt32LE(4, 0);
+    hdr.writeUInt32LE(4 + picklePayload, 4);
+    hdr.writeUInt32LE(picklePayload, 8);
+    hdr.writeUInt32LE(jsonBuf.length, 12);
+    jsonBuf.copy(hdr, 16);
+    return Buffer.concat([hdr, pkg, mainJs]);
+}
+
+function buildMiniWasm() {
+    // Модуль WASM v1: import env.host_tick (func), export wasm_step (func)
+    const typeSec = Buffer.from([1, 5, 1, 0x60, 0, 1, 0x7f]);
+    const impBody = Buffer.concat([
+        Buffer.from([1, 3]), Buffer.from('env'),
+        Buffer.from([9]), Buffer.from('host_tick'),
+        Buffer.from([0, 0]),
+    ]);
+    const impSec = Buffer.concat([Buffer.from([2, impBody.length]), impBody]);
+    const fnSec = Buffer.from([3, 2, 1, 0]);
+    const expBody = Buffer.concat([
+        Buffer.from([1, 9]), Buffer.from('wasm_step'),
+        Buffer.from([0, 1]),
+    ]);
+    const expSec = Buffer.concat([Buffer.from([7, expBody.length]), expBody]);
+    const codeSec = Buffer.from([10, 6, 1, 4, 0, 0x41, 42, 0x0b]);
+    return Buffer.concat([Buffer.from([0x00, 0x61, 0x73, 0x6d, 1, 0, 0, 0]), typeSec, impSec, fnSec, expSec, codeSec]);
+}
+
+test('Встроенный fallback binary_inspect разбирает PE32+, ELF64, ASAR, WASM, APK и битые файлы без REA', async t => {
+    const root = directory(t);
+    writeFileSync(join(root, 'probe.dll'), buildMiniPe64Dll());
+    writeFileSync(join(root, 'libprobe.so'), buildMiniElf64So());
+    writeFileSync(join(root, 'app.asar'), buildMiniAsar());
+    writeFileSync(join(root, 'core.wasm'), buildMiniWasm());
+    writeFileSync(join(root, 'demo.apk'), buildMiniZip('AndroidManifest.xml', '<manifest/>'));
+    writeFileSync(join(root, 'broken.exe'), Buffer.from([0x4d, 0x5a, 0x90, 0x00, 0x03]));
+
+    const peOverview = await inspectBinary(root, { path: 'probe.dll' }, { reaCli: 'none' });
+    assert.match(peOverview, /PE32\+ \(DLL\).*x86_64 \(64-бит\)/);
+    assert.match(peOverview, /ASLR.*HighEntropyVA.*NX\/DEP/);
+    assert.match(peOverview, /\.text\s+VA 0x180001000/);
+    assert.match(peOverview, /0x180001010\s+glimmer_calc/);
+    assert.match(peOverview, /KERNEL32\.dll: GetLastError/);
+    assert.match(peOverview, /GLIMMER_REA_PROBE_V1/);
+    assert.match(peOverview, /GlimmerWideTokenReady/);
+    assert.match(peOverview, /CLI rea не найден/);
+
+    const peSymbols = await inspectBinary(root, { path: 'probe.dll', action: 'symbols', target: 'calc' }, { reaCli: 'none' });
+    assert.match(peSymbols, /0x180001010\s+glimmer_calc/);
+    assert.doesNotMatch(peSymbols, /glimmer_banner/);
+
+    const peStrings = await inspectBinary(root, { path: 'probe.dll', action: 'strings', target: '/WideToken/' }, { reaCli: 'none' });
+    assert.match(peStrings, /\[utf16\]: "GlimmerWideTokenReady"/);
+
+    const peNoReaDecompile = await inspectBinary(root, { path: 'probe.dll', action: 'decompile', target: 'glimmer_calc' }, { reaCli: 'none' });
+    assert.match(peNoReaDecompile, /CLI rea не найден.*glimmer_calc.*0x180001010/);
+
+    const elfOverview = await inspectBinary(root, { path: 'libprobe.so' }, { reaCli: 'none' });
+    assert.match(elfOverview, /ELF64 LE.*x86_64/);
+    assert.match(elfOverview, /0x1000\s+elf_compute \[func\]/);
+    assert.match(elfOverview, /puts/);
+
+    const asarOverview = await inspectBinary(root, { path: 'app.asar' }, { reaCli: 'none' });
+    assert.match(asarOverview, /Electron ASAR Archive/);
+    assert.match(asarOverview, /glimmer-electron-demo@2\.4\.0 · main: dist\/main\.js/);
+    assert.match(asarOverview, /native\/bridge\.node/);
+
+    const wasmOverview = await inspectBinary(root, { path: 'core.wasm' }, { reaCli: 'none' });
+    assert.match(wasmOverview, /WebAssembly Binary Module \(v1\)/);
+    assert.match(wasmOverview, /wasm_step \[func\]/);
+    assert.match(wasmOverview, /env: host_tick \(func\)/);
+
+    const apkOverview = await inspectBinary(root, { path: 'demo.apk' }, { reaCli: 'none' });
+    assert.match(apkOverview, /Android Package \(APK\)/);
+
+    // Проверка Mach-O Universal, Minidump MDMP и GGUF заголовков
+    const fatMacho = Buffer.alloc(48);
+    fatMacho.writeUInt32BE(0xcafebabe, 0);
+    fatMacho.writeUInt32BE(2, 4);
+    fatMacho.writeUInt32BE(0x01000007, 8); // x86_64
+    fatMacho.writeUInt32BE(65536, 20);
+    fatMacho.writeUInt32BE(0x0100000c, 28); // arm64
+    fatMacho.writeUInt32BE(98304, 40);
+    writeFileSync(join(root, 'universal.dylib'), fatMacho);
+    const machoOut = await inspectBinary(root, { path: 'universal.dylib' }, { reaCli: 'none' });
+    assert.match(machoOut, /Mach-O Universal \(2 среза\).*x86_64.*arm64/);
+
+    const mdmp = Buffer.alloc(64);
+    mdmp.writeUInt32LE(0x504d444d, 0); // MDMP
+    mdmp.writeUInt16LE(0xa793, 4);
+    mdmp.writeUInt32LE(1, 8); // 1 stream
+    mdmp.writeUInt32LE(32, 12); // stream dir RVA
+    mdmp.writeUInt32LE(7, 32); // SystemInfoStream
+    mdmp.writeUInt32LE(24, 36);
+    mdmp.writeUInt32LE(44, 40);
+    mdmp.writeUInt16LE(9, 44); // PROCESSOR_ARCHITECTURE_AMD64
+    writeFileSync(join(root, 'crash.dmp'), mdmp);
+    const mdmpOut = await inspectBinary(root, { path: 'crash.dmp' }, { reaCli: 'none' });
+    assert.match(mdmpOut, /Windows Minidump.*x86_64/);
+
+    const brokenOverview = await inspectBinary(root, { path: 'broken.exe' }, { reaCli: 'none' });
+    assert.match(brokenOverview, /Неизвестный бинарный формат/);
+
+    assert.match(await inspectBinary(root, { path: 'missing.dll' }, { reaCli: 'none' }), /Файл не найден/);
+    assert.match(await inspectBinary(root, { path: '.' }, { reaCli: 'none' }), /указывает на каталог/);
+    assert.match(await inspectBinary(root, { path: 'probe.dll', action: 'decompile' }, { reaCli: 'none' }), /обязательно укажи имя функции/);
+    assert.match(await inspectBinary(root, { path: 'probe.dll', action: 'unknown_mode' }, { reaCli: 'none' }), /Неизвестный режим/);
+});
+
+test('Мок REA CLI: выжимка досье функции в бюджет, пропуск rea_progress и обработка таймаутов/ошибок', async t => {
+    const root = directory(t);
+    writeFileSync(join(root, 'probe.dll'), buildMiniPe64Dll());
+    const mockRea = join(root, 'mock-rea.mjs');
+    writeFileSync(mockRea, [
+        'const args = process.argv.slice(2);',
+        'const cmd = args[0];',
+        'process.stderr.write(JSON.stringify({ rea_progress: { phase: cmd, completed: 0, total: 1 } }) + "\\n");',
+        'if (cmd === "inspect-pe-imports") {',
+        '  process.stdout.write(JSON.stringify({ evidence_id: "ev_imp1", normalized_result: { imphash: { md5: "deadbeefcafe0000" }, coverage: { examined_dlls: 1, imports: 1, delay_imports: 0 } } }));',
+        '} else if (cmd === "search") {',
+        '  process.stdout.write(JSON.stringify({ evidence_id: "ev_srch1", provider: { name: "Ghidra", version: "12.1.4" }, normalized_result: [',
+        '    { address: "0x1800020c0", value: "GetLastError", symbol: { external: true } },',
+        '    { address: "0x180001010", value: "glimmer_calc", symbol: { external: false, source: "imported" } }',
+        '  ] }));',
+        '} else if (cmd === "function") {',
+        '  const target = args.find(a => a.startsWith("--procedure="))?.slice(12) ?? "";',
+        '  if (target === "slow_fn") { setTimeout(() => {}, 5000); }',
+        '  else if (target === "missing_fn") {',
+        '    process.stdout.write(JSON.stringify({ code: "invalid_request", message: "Procedure not found.", details: { issues: [{ message: "No symbol missing_fn" }] } }));',
+        '    process.exitCode = 1;',
+        '  } else {',
+        '    const hugePcode = Array.from({ length: 400 }, (_, i) => ({ id: "op_" + i, opcode: "INT_ADD", detail: "X".repeat(80) }));',
+        '    const longPseudo = "int glimmer_calc(int a, int b) {\\n" + Array.from({ length: 120 }, (_, i) => `  int step_${i} = a + b * ${i};`).join("\\n") + "\\n  return a + b * 7;\\n}";',
+        '    process.stdout.write(JSON.stringify({',
+        '      evidence_id: "ev_fn42", provider: { name: "Ghidra", version: "12.1.4" },',
+        '      normalized_result: {',
+        '        procedure: { name: "glimmer_calc", address: "0x180001010", signature: "int __fastcall glimmer_calc(int a, int b)", body: { total_bytes: 18, ranges: [{ start: "0x180001010", end: "0x180001021" }] } },',
+        '        native_api: { calling_convention: "__fastcall", parameters: [{ name: "a", data_type: "int", storage: "ECX:4" }, { name: "b", data_type: "int", storage: "EDX:4" }], return_type: { data_type: "int", storage: "EAX:4" } },',
+        '        callers: [{ name: "entry_caller", address: "0x180001000" }],',
+        '        callees: [{ name: "helper_mul", address: "0x180001080" }],',
+        '        referenced_strings: [{ address: "0x180002120", value: "GLIMMER_REA_PROBE_V1" }],',
+        '        pseudocode: longPseudo,',
+        '        assembly: ["0x180001010: LEA R8D, [RCX + RDX*0x8]", "0x180001021: RET"],',
+        '        native_value_flow: { operations: hugePcode },',
+        '      }',
+        '    }));',
+        '  }',
+        '} else if (cmd === "instructions") {',
+        '  process.stdout.write(JSON.stringify({ evidence_id: "ev_ins1", provider: { name: "Ghidra" }, normalized_result: { procedure: { name: "glimmer_calc", address: "0x180001010", body: { total_bytes: 18 } }, instructions: ["0x180001010: LEA R8D, [RCX + RDX*0x8]", "0x180001021: RET"] } }));',
+        '} else if (cmd === "xrefs") {',
+        '  process.stdout.write(JSON.stringify({ evidence_id: "ev_xr1", provider: { name: "Ghidra" }, normalized_result: [{ source_address: "0x180001004", source_procedure: { name: "DllMain" }, target_address: "0x180001010", kind: { type: "UNCONDITIONAL_CALL" } }] }));',
+        '}',
+    ].join('\n'));
+
+    const overview = await inspectBinary(root, { path: 'probe.dll' }, { reaCli: mockRea });
+    assert.match(overview, /imphash=deadbeefcafe0000/);
+
+    const syms = await inspectBinary(root, { path: 'probe.dll', action: 'symbols' }, { reaCli: mockRea });
+    assert.ok(syms.indexOf('glimmer_calc') < syms.indexOf('GetLastError'), 'собственные функции выше external');
+
+    const decomp = await inspectBinary(root, { path: 'probe.dll', action: 'decompile', target: 'glimmer_calc' }, { reaCli: mockRea, maxChars: 2400 });
+    assert.ok(decomp.length <= 2400);
+    assert.match(decomp, /glimmer_calc @ 0x180001010 \[Ghidra 12\.1\.4, ev_fn42\]/);
+    assert.match(decomp, /int __fastcall glimmer_calc\(int a, int b\)/);
+    assert.match(decomp, /ECX:4.*EDX:4.*EAX:4/);
+    assert.match(decomp, /entry_caller \(0x180001000\)/);
+    assert.doesNotMatch(decomp, /INT_ADD|rea_progress/);
+
+    const disasm = await inspectBinary(root, { path: 'probe.dll', action: 'disasm', target: 'glimmer_calc' }, { reaCli: mockRea });
+    assert.match(disasm, /0x180001010: LEA R8D/);
+
+    const xrefs = await inspectBinary(root, { path: 'probe.dll', action: 'xrefs', target: 'glimmer_calc' }, { reaCli: mockRea });
+    assert.match(xrefs, /0x180001004 \(DllMain\) -> 0x180001010 \[UNCONDITIONAL_CALL\]/);
+
+    const missing = await inspectBinary(root, { path: 'probe.dll', action: 'decompile', target: 'missing_fn' }, { reaCli: mockRea });
+    assert.match(missing, /\[invalid_request\].*No symbol missing_fn/);
+
+    const timedOut = await inspectBinary(root, { path: 'probe.dll', action: 'decompile', target: 'slow_fn' }, { reaCli: mockRea, ghidraTimeoutMs: 120 });
+    assert.match(timedOut, /Превышен лимит ожидания REA/);
+});
+
+test('JIT-памятка по бинарникам, стек Binary/RE и сохранение адресов/ошибок REA и Ghidra при сжатии вывода', t => {
+    clearKnowledgeCache();
+    const binDir = directory(t);
+    writeFileSync(join(binDir, 'target.exe'), buildMiniPe64Dll());
+
+    assert.equal(isBinaryArtifactPath('app/plugin.dll'), true);
+    assert.equal(isBinaryArtifactPath('/usr/lib/libcuda.so.1.2'), true);
+    assert.equal(isBinaryArtifactPath('bundle/app.asar'), true);
+    assert.equal(isBinaryArtifactPath('src/index.ts'), false);
+
+    const stack = detectProjectStack(binDir);
+    assert.equal(stack.binaryArtifacts, true);
+    assert.deepEqual(stack.labels, ['Binary/RE']);
+
+    const catalog = ['reverse-engineer-anything', 'svelte-ui-craft', 'mob-add', 'goal-loop'].map(name => ({
+        name,
+        description: 'Навык ' + name,
+        filePath: join('C:\\global\\skills', name, 'SKILL.md'),
+    }));
+    const filteredNames = filterSkillsForProject(catalog, binDir).map(s => s.name);
+    assert.ok(filteredNames.includes('reverse-engineer-anything'));
+    assert.ok(filteredNames.includes('goal-loop'));
+    assert.ok(!filteredNames.includes('svelte-ui-craft'));
+    assert.ok(!filteredNames.includes('mob-add'));
+
+    const seen = new Set();
+    const hint = jitHintForFile(binDir, 'target.exe', seen);
+    assert.match(hint, /binary_inspect/);
+    assert.match(hint, /reverse-engineer-anything/);
+    assert.equal(jitHintForFile(binDir, 'other.dll', seen), '');
+
+    // 1) Вычистка rea_progress + сохранение JSON-ошибок REA и ошибок Ghidra в середине длинного вывода
+    const reaErrorLog = [
+        ...Array.from({ length: 40 }, (_, i) => `{"rea_progress":{"phase":"step_${i}","sequence":${i}}}`),
+        'H'.repeat(5000),
+        '{"code":"provider_timeout","message":"Ghidra startup exceeded deadline","details":{"setting":"ghidra.startup_timeout_ms"}}',
+        'ERROR REPORT: DecompileException in analyzeHeadless at 0x180001010',
+        'T'.repeat(8000),
+    ].join('\n');
+    const compactedErr = compactCommandOutput(reaErrorLog, 4000);
+    assert.ok(compactedErr.length <= 4000);
+    assert.doesNotMatch(compactedErr, /rea_progress/);
+    assert.match(compactedErr, /provider_timeout/);
+    assert.match(compactedErr, /DecompileException/);
+
+    // 2) Сохранение адресов/символов дизассемблера и вырезание сырых hex-простыней
+    const hexNoise = Array.from({ length: 200 }, () => '00401000  48 89 5c 24 08 48 89 74 24 10 57 48 83 ec 20 48  |H.\\$.H.t$.WH.. H|').join('\n');
+    const disasmLog = [
+        'Header info',
+        hexNoise,
+        '0x180001010 <glimmer_calc>:',
+        '0x180001015: CMOVGE EAX, R8D',
+        hexNoise,
+        'Done',
+    ].join('\n');
+    const compactedAsm = compactCommandOutput(disasmLog, 3000);
+    assert.ok(compactedAsm.length <= 3000);
+    assert.match(compactedAsm, /0x180001010 <glimmer_calc>:/);
+
+    // 3) Одиночная гигантская JSON-строка rea --format json сохраняет procedure/address из середины
+    const giantJsonLine = '{"header":"' + 'A'.repeat(6000) +
+        '","normalized_result":{"procedure":{"address":"0x180001010","name":"glimmer_calc"}},"tail":"' +
+        'B'.repeat(6000) + '"}';
+    const compactedJson = compactCommandOutput(giantJsonLine, 2500);
+    assert.ok(compactedJson.length <= 2500);
+    assert.match(compactedJson, /"procedure":\{"address":"0x180001010","name":"glimmer_calc"\}/);
+});
+
+test('Живая проверка установленного REA CLI (+ Ghidra 12.1.4) на временном PE32+ x64 DLL с автоочисткой', {
+    skip: !resolveReaCli() ? 'REA CLI не установлен на этой машине' : false,
+}, async t => {
+    const tempDir = mkdtempSync(join(tmpdir(), 'glimmer-rea-live-'));
+    t.after(() => rmSync(tempDir, { recursive: true, force: true }));
+
+    const dllPath = join(tempDir, 'live_probe.dll');
+    writeFileSync(dllPath, buildMiniPe64Dll());
+
+    const overview = await inspectBinary(tempDir, { path: 'live_probe.dll', action: 'overview' });
+    assert.ok(overview.length <= 14336);
+    assert.match(overview, /REA PE-проверка \(ev_[0-9a-f]+\): imphash=[0-9a-f]{32}/);
+    assert.match(overview, /0x180001010\s+glimmer_calc/);
+
+    const decomp = await inspectBinary(tempDir, { path: 'live_probe.dll', action: 'decompile', target: 'glimmer_calc' });
+    assert.ok(decomp.length <= 14336);
+    assert.match(decomp, /glimmer_calc @ 0x180001010 \[Ghidra/);
+    assert.match(decomp, /param_2 \* 7|\* 7/);
 });

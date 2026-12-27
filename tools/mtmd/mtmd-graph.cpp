@@ -43,6 +43,37 @@ mtmd_graph::mtmd_graph(mtmd_subcontext * ctx, const mtmd_image_f32 & img) :
     gf = ggml_new_graph_custom(ctx0, ctx->max_nodes, false);
 }
 
+mtmd_graph::mtmd_graph(const mtmd_model & custom_model, const mtmd_image_f32_batch & batch,
+                       mtmd_flash_attn_type fa_type, std::vector<uint8_t> & meta_buf, int max_nodes) :
+        model(custom_model),
+        hparams(model.hparams),
+        proj_type(custom_model.proj_type),
+        img(batch.entries[0]),
+        img_batch(&batch),
+        patch_size(hparams.patch_size),
+        n_patches_x(img.nx() / patch_size),
+        n_patches_y(img.ny() / patch_size),
+        n_patches(n_patches_x * n_patches_y),
+        n_embd(hparams.n_embd),
+        n_head(hparams.n_head),
+        n_head_kv(hparams.n_head_kv),
+        d_head(hparams.n_embd_head > 0 ? hparams.n_embd_head : (n_head > 0 ? n_embd / n_head : 0)),
+        n_layer(hparams.n_layer),
+        n_mmproj_embd(custom_model.n_mmproj_embd()),
+        eps(hparams.eps),
+        kq_scale(d_head > 0 ? 1.0f / sqrtf((float)d_head) : 0.0f),
+        flash_attn_type(fa_type),
+        n_batch((int) batch.entries.size()) {
+    struct ggml_init_params params = {
+        /*.mem_size   =*/ meta_buf.size(),
+        /*.mem_buffer =*/ meta_buf.data(),
+        /*.no_alloc   =*/ true,
+    };
+    ctx0_ptr.reset(ggml_init(params));
+    ctx0 = ctx0_ptr.get();
+    gf = ggml_new_graph_custom(ctx0, max_nodes, false);
+}
+
 mtmd_graph::mtmd_graph(const mtmd_graph & parent) :
         model(parent.model),
         hparams(parent.hparams),

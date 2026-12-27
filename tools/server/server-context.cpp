@@ -24,6 +24,7 @@
 #include "log.h"
 #include "sampling.h"
 #include "speculative.h"
+#include "speculative-tree.h"
 #include "mtmd.h"
 #include "mtmd-helper.h"
 #include "base64.hpp"
@@ -475,6 +476,16 @@ struct server_slot {
     // not in server_slot_stats to avoid copying to every task result
     std::vector<uint64_t> n_accepted_per_pos;
 
+    // статистика фактически построенных спекулятивных BFS-деревьев за запрос
+    uint64_t spec_tree_rounds       = 0;
+    uint64_t spec_tree_depth_sum    = 0;
+    uint32_t spec_tree_depth_max    = 0;
+    uint64_t spec_tree_width_sum    = 0;
+    uint32_t spec_tree_width_max    = 0;
+    uint64_t spec_tree_nodes_sum    = 0;
+    uint64_t spec_tree_accepted_sum = 0;
+    uint32_t spec_tree_accepted_max = 0;
+
     std::function<void(int /* id_slot */)>   callback_on_release;
     std::function<void(const server_slot &)> callback_on_reset; // called before reset()
 
@@ -521,6 +532,14 @@ struct server_slot {
         // note: callback_on_reset() must have run before this, see release()
         stats = {};
         n_accepted_per_pos.clear();
+        spec_tree_rounds       = 0;
+        spec_tree_depth_sum    = 0;
+        spec_tree_depth_max    = 0;
+        spec_tree_width_sum    = 0;
+        spec_tree_width_max    = 0;
+        spec_tree_nodes_sum    = 0;
+        spec_tree_accepted_sum = 0;
+        spec_tree_accepted_max = 0;
 
         n_predict_max = -1;
 
@@ -905,6 +924,17 @@ struct server_slot {
             SLT_INF(*this,
                     "draft acceptance = %0.5f (%5d accepted / %5d generated), mean len = %5.2f\n",
                     draft_ratio, n_draft_accepted, n_draft_total, mean_acc_len);
+            if (spec_tree_rounds > 0) {
+                const double mean_tree_depth = (double) spec_tree_depth_sum    / (double) spec_tree_rounds;
+                const double mean_tree_width = (double) spec_tree_width_sum    / (double) spec_tree_rounds;
+                const double mean_tree_nodes = (double) spec_tree_nodes_sum    / (double) spec_tree_rounds;
+                const double mean_branch_acc = (double) spec_tree_accepted_sum / (double) spec_tree_rounds;
+                SLT_INF(*this,
+                        "draft tree depth = %5.2f avg / %2u max, width = %5.2f avg / %2u max (%4.1f spec nodes), accepted branch = %5.2f avg / %2u max (%5" PRIu64 " tree rounds)\n",
+                        mean_tree_depth, spec_tree_depth_max,
+                        mean_tree_width, spec_tree_width_max, mean_tree_nodes,
+                        mean_branch_acc, spec_tree_accepted_max, spec_tree_rounds);
+            }
             SLT_TRC(*this,
                     "     acc per pos = (%s)\n", acceptance_rates_per_pos.c_str());
         }
@@ -4370,7 +4400,13 @@ private:
             auto & draft = slot.spec_draft;
             auto & ckpt  = slot.spec_ckpt;
 
-            slot.stats.n_draft_tokens += !slot.spec_tree.empty() ? (size_t) slot.spec_tree.n_horizon : draft.size();
+            if (!slot.spec_tree.empty()) {
+                const auto tree_shape = common_dflash2_measure_tree(slot.spec_tree);
+                slot.spec_tree.n_horizon = tree_shape.max_depth;
+                slot.stats.n_draft_tokens += (size_t) tree_shape.max_depth;
+            } else {
+                slot.stats.n_draft_tokens += draft.size();
+            }
 
             // TODO: avoid restoring the draft context and re-evaluating the drafted tokens when not needed [TAG_SPEC_AVOID_DRAFT_REEVAL]
             const bool use_ckpt_dft = ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
@@ -5513,7 +5549,8 @@ private:
             // save the original draft size
             const bool   was_tree     = !slot.spec_tree.empty();
             const size_t n_tree_nodes = slot.spec_tree.nodes.size();
-            const size_t n_draft      = was_tree ? (size_t) slot.spec_tree.n_horizon : slot.spec_draft.size();
+            const auto   tree_shape   = was_tree ? common_dflash2_measure_tree(slot.spec_tree) : common_dflash2_tree_shape{};
+            const size_t n_draft      = was_tree ? (size_t) tree_shape.max_depth : slot.spec_draft.size();
             std::vector<int32_t> accepted_tree_nodes;
 
             GGML_ASSERT(n_draft > 0);
@@ -5534,13 +5571,23 @@ private:
                         accepted_tree_nodes, &slot.spec_entropy_ema);
                 GGML_ASSERT(accepted.size() >= 1 && accepted.size() == accepted_tree_nodes.size());
 
+                const size_t branch_accepted = accepted.size() - 1;
+                slot.spec_tree_rounds       += 1;
+                slot.spec_tree_depth_sum    += (uint64_t) tree_shape.max_depth;
+                slot.spec_tree_depth_max     = std::max(slot.spec_tree_depth_max, (uint32_t) tree_shape.max_depth);
+                slot.spec_tree_width_sum    += (uint64_t) tree_shape.max_width;
+                slot.spec_tree_width_max     = std::max(slot.spec_tree_width_max, (uint32_t) tree_shape.max_width);
+                slot.spec_tree_nodes_sum    += (uint64_t) tree_shape.spec_nodes;
+                slot.spec_tree_accepted_sum += (uint64_t) branch_accepted;
+                slot.spec_tree_accepted_max  = std::max(slot.spec_tree_accepted_max, (uint32_t) branch_accepted);
+
                 slot.spec_tree.clear();
                 common_speculative_update_entropy(spec.get(), slot.id, slot.spec_entropy_ema);
-                common_speculative_accept(spec.get(), slot.id, (uint16_t) (accepted.size() - 1));
+                common_speculative_accept(spec.get(), slot.id, (uint16_t) branch_accepted);
 
                 if (trace > 0) {
-                    SLT_INF(slot, "accepted %2zu/%2zu tree draft tokens (%2zu nodes)\n",
-                            accepted.size() - 1, n_draft, n_tree_nodes);
+                    SLT_INF(slot, "accepted %2zu/%2zu tree draft tokens (depth = %2d, width = %2d, %2zu nodes)\n",
+                            branch_accepted, n_draft, tree_shape.max_depth, tree_shape.max_width, n_tree_nodes);
                 }
 
                 slot.spec_draft = std::move(accepted);
