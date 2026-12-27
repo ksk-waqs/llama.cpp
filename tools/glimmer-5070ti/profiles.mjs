@@ -5,7 +5,6 @@ const attention = {
     margin: 512, micro: 512, draftMicro: 128, draft: 7, layers: 'all', sampler: 'probabilistic',
     lazy: true, ffn: true,
 };
-const dense = '^blk[.][0-9]+[.]ffn_(up|gate|down)[.]weight$=CPU';
 const gsq = {
     ...attention, draftMicro: 256, draft: 15, context: 131072, kv: 'q4_0',
     prefetch: true, hybrid: true, gsq: true, leanDraft: true, vision: true, dflashFast: true,
@@ -25,12 +24,6 @@ export const profiles = {
     espresso: {
         margin: 512, micro: 512, draftMicro: 256, draft: 15, layers: 'all', sampler: 'probabilistic',
         lazy: true, ffn: true, prefetch: true, hybrid: true, leanDraft: true, vision: true, dflashFast: true,
-    },
-    studio: {
-        margin: 3072, micro: 512, draftMicro: 128, draft: 7, layers: 'all', sampler: 'probabilistic',
-        studio: true, lazy: true, threads: 6, ngl: 53, load: 'mmap',
-        tensors: dense + ',^blk[.][0-9]+[.]attn_(q|k|v|gate|output)[.]weight$=CPU',
-        draftTensors: dense + ',^selector_(predecessor|successor)[.]weight$=CPU',
     },
     prefetch: { ...attention, prefetch: true },
     attention: { ...attention },
@@ -158,9 +151,6 @@ export function weightMode(name) {
 // Переменные действуют только в дочерних процессах конкретного профиля.
 export function profileEnv(name, env, { sharedBench = false } = {}) {
     const p = profile(name);
-    if (p.studio) return {
-        ...env, LLAMA_GLIMMER_STUDIO: '1', LLAMA_GLIMMER_MAP_FFN: '1', GGML_OP_OFFLOAD_MIN_BATCH: '1',
-    };
     if (!p.ffn) return env;
     return {
         ...env,
@@ -226,7 +216,7 @@ export function preset(name, weights, additionalMiB = 0, { sharedBench = false }
     if (weights?.refusal) options['refusal-vector'] = iniPath(weights.refusal);
     else if (weights?.lora) options.lora = iniPath(weights.lora);
     if (weights?.cvec) options['control-vector'] = iniPath(weights.cvec);
-    if (weights?.slotCache && !p.studio) options['slot-save-path'] = iniPath(weights.slotCache);
+    if (weights?.slotCache) options['slot-save-path'] = iniPath(weights.slotCache);
     if (p.lazy) options['lazy-mode'] = 'on';
     // Для отдельного сравнения на занятой карте хостовые FFN читаются из файла.
     // Без второго кэша промптов запуск не резервирует ещё до 8 ГиБ.
@@ -234,13 +224,6 @@ export function preset(name, weights, additionalMiB = 0, { sharedBench = false }
         if (!p.gsq || p.context !== 131072) throw Error('Общий стенд требует GSQ 128K');
         Object.assign(options, { 'cache-ram': 0, 'ctx-checkpoints': 0, threads: 6, 'threads-batch': 6 });
     }
-    // Раскладка на старте фиксирована. Дополнительные копии весов можно освободить
-    // без изменения графа. У активного слота остаётся кэш префикса и четыре снимка.
-    if (p.studio) Object.assign(options, {
-        fit: 'off', 'n-gpu-layers': p.ngl, 'load-mode': p.load,
-        'override-tensor': p.tensors, 'override-tensor-draft': p.draftTensors,
-        'cache-ram': 0, 'ctx-checkpoints': 4, 'no-warmup': true, poll: 0, 'poll-batch': 0,
-    });
     if (p.threads) Object.assign(options, { threads: p.threads, 'threads-batch': p.threads });
     return ['version = 1', '', '[' + p.alias + ']',
         ...Object.entries(options).map(([k, v]) => k + ' = ' + v), ''].join('\n');

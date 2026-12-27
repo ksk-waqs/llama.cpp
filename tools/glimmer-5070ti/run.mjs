@@ -58,7 +58,6 @@ export function memoryBudget(devices, freeMiB, margin) {
 // Учитываем также кэш, инструменты и запуск других программ во время работы.
 export const mappedReserveMiB = 8192;
 export const mappedMinimumMiB = 6000;
-export const studioMinimumMiB = Object.freeze({ commit: 11264, ram: 8192, vram: 8192 });
 export const qwen4MinimumMiB = Object.freeze({ commit: 11264, ram: 8192, vram: 7168 });
 
 // Только стенд с чтением FFN из файла и без кэша прошлых диалогов.
@@ -126,14 +125,6 @@ export function memoryWarning(budget, name) {
         return;
     }
     const p = profile(name);
-    if (p.studio) {
-        if (budget.commitFreeMiB < studioMinimumMiB.commit || budget.ramFreeMiB < studioMinimumMiB.ram ||
-                budget.freeMiB < studioMinimumMiB.vram) {
-            return 'Insufficient Windows memory for studio. Free MiB: RAM ' + budget.ramFreeMiB +
-                ', Windows commit ' + budget.commitFreeMiB + ', VRAM ' + budget.freeMiB + '.';
-        }
-        return;
-    }
     const deviceMiB = Math.max(0, budget.cudaFreeMiB - budget.fitTargetMiB);
     const commitMiB = p.gsq ? gsqMemory(name).commit : p.hybrid ? 17200 : p.mapped ? deviceMiB + mappedReserveMiB : !p.draft ? 19500 : p.ffn ? 20000 : 23500;
     const ramMiB = Math.max(p.hybrid ? 3072 : 0, (p.gsq ? gsqMemory(name).workingSet : p.hybrid ? 17800 : p.mapped ? 21000 : commitMiB) - deviceMiB);
@@ -150,7 +141,6 @@ export function memoryWarning(budget, name) {
 export function minimumCommitMiB(name) {
     if (isBasaltProfile(name)) return qwen4MinimumMiB.commit;
     const p = profile(name);
-    if (p.studio) return studioMinimumMiB.commit;
     if (p.gsq) return gsqMemory(name).minimum;
     if (p.hybrid) return 11860 + (p.draft ? 1705 + 2435 : 1640);
     const weightsMiB = (p.lazy ? 14226 : 15589) + (p.draft ? 1785 : 0);
@@ -181,7 +171,6 @@ export function allocation(log) {
             host: Number(host[1]), total: Number(host[2]), projectedMiB: Number(host[3]), budgetMiB: Number(host[4]),
         } : null,
         prefetchActive: log.includes('NVFP4 weight prefetch active on CUDA0'),
-        studio: /Glimmer studio: 431 mapped weights, direct reads (enabled|disabled), one memory controller/.exec(log)?.[1] ?? null,
         mappedFFN: new Set([...log.matchAll(/tensor (blk\.\d+\.ffn_(?:gate|up|down)\.weight) .+lazy read enabled/g)].map(m => m[1])).size,
         mappedVisionMiB: Number(/Glimmer vision: mapped ([\d.]+) MiB read-only on CPU/.exec(log)?.[1] ?? 0),
         lazyEmbedding: log.includes('tensor token_embd.weight') && /token_embd\.weight .+lazy read enabled/.test(log),
@@ -619,7 +608,7 @@ export async function runBasaltServer(name, context) {
 
 export async function runServer(name, context, job) {
     context.signal?.throwIfAborted();
-    const { alias, context: expectedContext, draft, margin, ffn, prefetch, lazy, mapped, studio, hybrid } = profile(name);
+    const { alias, context: expectedContext, draft, margin, ffn, prefetch, lazy, mapped, hybrid } = profile(name);
     const binary = context.binary ?? defaultBinary;
     await checkPort();
     const file = join(context.folder, name + '-' + timestamp());
@@ -630,19 +619,13 @@ export async function runServer(name, context, job) {
     const budget = sharedBench ? sharedBenchBudget(available) : mapped ? mappedBudget(available) : available;
     if (budget) console.log('Memory before loading:', budget);
     const warning = sharedBench ? null : memoryWarning(budget, name);
-    if (studio && (!Number.isFinite(budget?.commitFreeMiB) || !Number.isFinite(budget.ramFreeMiB) ||
-            !Number.isFinite(budget.freeMiB) || warning)) throw Error(warning || 'Studio needs Windows memory counters.');
     if (warning) console.warn(warning);
     if (!sharedBench) checkCommit(budget, name);
-    let slotCache = null, identity;
-    let weightsForPreset = context.weights;
-    if (!studio) {
-        slotCache = context.slotCache ?? join(work, 'slot-cache');
-        await mkdir(slotCache, { recursive: true });
-        weightsForPreset = { ...context.weights, slotCache };
-        // Если файл заменят во время работы, слот всё равно относится к весам на момент загрузки.
-        if (!job) identity = await slotIdentity(name, weightsForPreset, context.verified, context.signal);
-    }
+    const slotCache = context.slotCache ?? join(work, 'slot-cache');
+    await mkdir(slotCache, { recursive: true });
+    const weightsForPreset = { ...context.weights, slotCache };
+    // Если файл заменят во время работы, слот всё равно относится к весам на момент загрузки.
+    const identity = !job ? await slotIdentity(name, weightsForPreset, context.verified, context.signal) : undefined;
     await writeFile(file + '.ini', preset(name, weightsForPreset, budget?.additionalMiB, { sharedBench }));
     const log = createWriteStream(file + '.log', { flags: 'wx' });
     await once(log, 'open');
@@ -699,10 +682,6 @@ export async function runServer(name, context, job) {
         if (lazy && !memory.lazyEmbedding) throw Error('Lazy input embedding not enabled. Check ' + file + '.log');
         if (mapped && (!memory.mappedFFN || memory.mappedFFN !== memory.ffn.host)) {
             throw Error('Incomplete FFN mapping. Check ' + file + '.log');
-        }
-        if (studio && (!memory.studio || memory.mappedFFN !== 156 || memory.features !== 'device buffer' ||
-                memory.gpuLayers[0]?.used !== 53 || memory.gpuLayers[1]?.used !== 6)) {
-            throw Error('Incomplete Glimmer studio setup. Check ' + file + '.log');
         }
         if (draft && memory.fitSkippedDraft) console.warn('The draft was not included in --fit. Check memory usage.');
         if (budget) memory.budget = budget;
@@ -892,7 +871,7 @@ export async function main([action, ...args], { signal, onStage } = {}) {
     if (!['tune', 'serve', 'stop', 'verify', 'edition', 'cvec', 'answer-now'].includes(action) || extra.length ||
         (!['serve', 'edition', 'cvec', 'answer-now'].includes(action) && arg)) throw Error(usage);
     if (values.server !== undefined && (!values.server || action !== 'serve' || !arg)) throw Error(usage);
-    if (values.server && (isBasaltProfile(arg) || profile(arg).mapped || profile(arg).studio)) throw Error('Use ' + arg + ' with the local build only.');
+    if (values.server && (isBasaltProfile(arg) || profile(arg).mapped)) throw Error('Use ' + arg + ' with the local build only.');
     if (action === 'cvec') {
         if (!arg) {
             const enabled = await readCvecEnabled(work);

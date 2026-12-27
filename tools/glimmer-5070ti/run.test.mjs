@@ -180,7 +180,7 @@ test('независимые предупреждения о нехватке ф
 
 test('защита от исчерпания общего лимита работает и при свободной видеокарте', () => {
     for (const [name, need] of [['base', 17637], ['prefetch', 19083], ['attention', 19083],
-            ['balanced', 20446], ['reserve', 20446], ['mapped', 14192], ['studio', 11264]]) {
+            ['balanced', 20446], ['reserve', 20446], ['mapped', 14192]]) {
         const stats = { cudaFreeMiB: 15037, ramFreeMiB: 15000, commitFreeMiB: need - 1 };
         assert.throws(() => checkCommit(stats, name), new RegExp('Windows commit for ' + name + '.*' + need + ' MiB'));
         assert.doesNotThrow(() => checkCommit({ ...stats, commitFreeMiB: need }, name));
@@ -251,48 +251,18 @@ test('отдельно учитываются число матриц в RAM и 
     assert.equal(allocation('Glimmer FFN placement unavailable').ffn, null);
 });
 
-test('совместный режим сохраняет профиль модели и выделяет память для других программ', () => {
-    const budget = { commitFreeMiB: 11264, ramFreeMiB: 8192, freeMiB: 8192 };
-    assert.equal(memoryWarning(budget, 'studio'), undefined);
-    for (const [key, n] of Object.entries(budget)) {
-        assert.match(memoryWarning({ ...budget, [key]: n - 1 }, 'studio'), /Insufficient Windows memory/);
-    }
-    const clean = serverEnv('GPU-0', { LLAMA_GLIMMER_STUDIO:'1', LLAMA_GLIMMER_PREFETCH:'1' });
-    assert.equal(clean.LLAMA_GLIMMER_STUDIO, undefined);
-    const env = profileEnv('studio', clean);
-    assert.equal(env.LLAMA_GLIMMER_STUDIO, '1');
-    assert.equal(env.LLAMA_GLIMMER_MAP_FFN, '1');
-    assert.equal(env.LLAMA_GLIMMER_FIT_FFN, undefined);
-    assert.equal(env.LLAMA_GLIMMER_PREFETCH, undefined);
-    assert.equal(env.GGML_OP_OFFLOAD_MIN_BATCH, '1');
-    const ini = preset('studio', paths);
-    for (const line of ['n-gpu-layers = 53', 'spec-draft-ngl = all', 'threads = 6', 'threads-batch = 6',
-            'poll = 0', 'poll-batch = 0', 'cache-ram = 0', 'ctx-checkpoints = 4', 'no-warmup = true',
-            'lazy-mode = on', 'ubatch-size = 512', 'spec-draft-n-ubatch = 128']) {
-        assert.ok(ini.split('\n').includes(line));
-    }
-    const targets = profile('studio');
-    assert.ok(ini.includes('override-tensor = ' + targets.tensors + '\n'));
-    assert.ok(ini.includes('override-tensor-draft = ' + targets.draftTensors + '\n'));
-    for (const mode of ['enabled', 'disabled']) {
-        const log = 'Glimmer studio: 431 mapped weights, direct reads ' + mode + ', one memory controller';
-        assert.equal(allocation(log).studio, mode);
-        assert.equal(allocation(log.replace('431', '430')).studio, null);
-    }
-});
-
 test('all candidates use their target context, GGUF and sampling; only baseline disables DFlash-2', () => {
     for (const name in profiles) {
         const p = profile(name);
         const ini = preset(name, p.custom ? { [p.custom]: paths.model, leanDraft: paths.draft, mmproj: 'C:/vision.gguf' } : paths);
         for (const v of ['model = C:/Test Models/NVFP4.gguf', `ctx-size = ${p.context}`,'parallel = 1',
-            name === 'studio' ? 'fit = off' : 'fit = on',
+            'fit = on',
             'temp = 0.6','top-p = 0.95','top-k = 64','min-p = 0.05','flash-attn = on','jinja = true',
             'reasoning-effort = high',`cache-type-k = ${p.kv}`,`cache-type-v = ${p.kv}`,'cache-prompt = true',
-            name === 'studio' ? 'load-mode = mmap' : 'load-mode = none',p.custom ? 'mmproj = C:/vision.gguf' : 'no-mmproj = true',
+            'load-mode = none',p.custom ? 'mmproj = C:/vision.gguf' : 'no-mmproj = true',
             'verbosity = 4','cors-origins = http://127.0.0.1:9931'])
             assert.ok(ini.split('\n').includes(v));
-        if (name !== 'studio') assert.doesNotMatch(ini, /^(?:n-)?gpu-layers =/m);
+        assert.doesNotMatch(ini, /^(?:n-)?gpu-layers =/m);
         if (name !== 'base') {
             assert.match(ini, /\[glimmer-df\]/);
             assert.match(ini, /spec-type = draft-dflash2/);
@@ -302,6 +272,7 @@ test('all candidates use their target context, GGUF and sampling; only baseline 
         } else assert.doesNotMatch(ini, /spec-draft/);
     }
     assert.throws(() => preset('toString', paths));
+    assert.throws(() => preset('studio', paths));
     assert.throws(() => preset('cpu', { ...paths, draft:'x\n[other]' }));
 });
 
@@ -316,7 +287,6 @@ test('обе сборки Glimmer сохраняют режим GSQ 128K и тр
     assert.equal(weightMode('gsq32'), 'gsq');
     assert.equal(weightMode('lungo'), 'lungo');
     assert.equal(weightMode('espresso'), 'espresso');
-    assert.equal(weightMode('studio'), 'full');
     assert.deepEqual(profileEnv(defaultProfile, {}), profileEnv('gsq', {}));
     for (const [name, extra] of [['custom11', 472], ['custom58', 854]]) {
         assert.equal(preset(name, w), original.replace('model = base.gguf', 'model = ' + w[name]));
@@ -704,7 +674,6 @@ test('GSQ-RCO 128K and 256K profiles, IQ3_XXS ftype validation and 128K ready ch
     assert.ok(ini256.split('\n').includes('cache-type-k = q4_0'));
     assert.ok(ini256.split('\n').includes('control-vector = C:/Models/Partner-CVec.gguf'));
     assert.ok(ini256.split('\n').includes('slot-save-path = C:/Cache/slot-cache'));
-    assert.ok(!preset('studio', { ...gsqWeights, slotCache: 'C:\\Cache\\slot-cache' }).includes('slot-save-path'));
 
     const props128 = await ready('glimmer-df', () => true, async path => path === '/models'
         ? { data: [{ id: 'glimmer-df', status: { value: 'loaded' } }] }
