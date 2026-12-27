@@ -427,10 +427,20 @@ export function quickLintFile(cwd, targetPath, priorText = '') {
 
 const ANSI_RE = /\x1B\[[0-9;]*[A-Za-z]/g;
 const PROGRESS_NOISE_RE = /^(?:\s*(?:Downloading|Downloaded|Compiling|Checking|Resolving|Fetching|Unpacking)\s+\S+.*|\s*\d+%\s*\[.*\]\s*)$/i;
-const ERROR_SIGNAL_RE = /\b(?:error(?:\[\w+\])?:|ERR!|FAIL(?:ED|URE)?\b|Exception\b|panic(?:ked)?\b|cannot find symbol|not ok\b|AssertionError|SyntaxError|TypeError|ReferenceError|undefined reference)/i;
+const ERROR_SIGNAL_RE = /\b(?:error(?:\[\w+\]|[ \t]+[a-z]+\d+)?\s*:|ERR!|FAIL(?:ED|URE)?\b|Exception\b|panic(?:ked)?\b|cannot find symbol|not ok\b|AssertionError|SyntaxError|TypeError|ReferenceError|undefined reference)/i;
+
+function diagnosticExcerpt(line, at, budget) {
+    if (line.length <= budget) return line;
+    // У длинного пути оставляем имя файла и позицию перед самим сообщением.
+    const start = Math.max(0, at - Math.floor(budget * 0.4));
+    const prefix = start ? '…' : '';
+    const excerpt = prefix + line.slice(start);
+    return excerpt.length <= budget ? excerpt : excerpt.slice(0, budget - 1) + '…';
+}
 
 export function compactCommandOutput(text, limit = 16384) {
     if (typeof text !== 'string' || text.length <= limit) return text;
+    if (limit <= 0) return '';
     const clean = text.replace(ANSI_RE, '');
     const lines = clean.split(/\r?\n/);
     const filtered = [];
@@ -444,30 +454,37 @@ export function compactCommandOutput(text, limit = 16384) {
     }
     const joined = filtered.join('\n');
     if (joined.length <= limit) {
-        return skippedNoise > 0 ? `[glimmer-local: скрыто ${skippedNoise} строк прогресса загрузки/сборки]\n${joined}` : joined;
+        const note = `[glimmer-local: скрыто ${skippedNoise} строк прогресса загрузки/сборки]\n`;
+        return skippedNoise && note.length + joined.length <= limit ? note + joined : joined;
     }
-    const headLen = Math.floor(limit * 0.28);
-    const tailLen = Math.floor(limit * 0.42);
-    const head = joined.slice(0, headLen);
-    const tail = joined.slice(-tailLen);
-    const middle = joined.slice(headLen, joined.length - tailLen);
+    // Ищем диагностику в целых строках. Разрез внутри пути или кода ошибки
+    // не должен лишить модель причины сбоя.
+    const middleBudget = Math.min(limit, Math.max(256, Math.floor(limit * 0.3)));
+    const headLen = Math.floor((limit - middleBudget) * 0.4);
+    const tailLen = limit - middleBudget - headLen;
+    const header = limit > 256 ? '\n[… ключевые ошибки из середины вывода …]\n' : '';
+    const footer = limit > 256 ? '\n[…]\n' : '';
+    let available = middleBudget - header.length - footer.length;
+    let offset = 0;
     const highlights = [];
     const seen = new Set();
-    for (const line of middle.split('\n')) {
+    for (const line of filtered) {
+        if (offset >= joined.length - tailLen || available <= 0 || highlights.length >= 28) break;
+        offset += line.length + 1;
+        if (offset <= headLen) continue;
         const trimmed = line.trim();
-        if (!trimmed || trimmed.length > 260) continue;
-        if (ERROR_SIGNAL_RE.test(trimmed) && !seen.has(trimmed)) {
-            seen.add(trimmed);
-            highlights.push(trimmed);
-            if (highlights.length >= 28) break;
-        }
+        const at = trimmed.search(ERROR_SIGNAL_RE);
+        if (at < 0 || seen.has(trimmed)) continue;
+        if (highlights.length && available < 64) break;
+        seen.add(trimmed);
+        const excerpt = diagnosticExcerpt(trimmed, at, Math.min(1024, available));
+        highlights.push(excerpt);
+        available -= excerpt.length + 1;
     }
-    const omitted = joined.length - headLen - tailLen;
-    const middleBlock = highlights.length
-        ? `\n\n[… скрыто ${omitted} символов промежуточного вывода; ключевые ошибки из середины (${highlights.length}): …]\n` +
-            highlights.join('\n') + '\n[… конец выборки ошибок, ниже хвост вывода …]\n\n'
-        : `\n\n[… скрыто ${omitted} символов промежуточного вывода без маркеров ошибок …]\n\n`;
-    return head + middleBlock + tail;
+    const middle = highlights.length ? header + highlights.join('\n') + footer : (limit > 32 ? '\n[…]\n' : '…');
+    const left = limit - middle.length;
+    const head = Math.floor(left * 0.4);
+    return joined.slice(0, head) + middle + joined.slice(joined.length - (left - head));
 }
 
 // ─── Карта репозитория (repo_map) ─────────────────────────────────────────────
@@ -896,29 +913,67 @@ function lookupMinecraftJava(root, symbol, query, neoVersion) {
     return results;
 }
 
-function parseCargoLockVersions(lockText) {
-    const versions = new Map();
-    for (const block of lockText.split(/\[\[package\]\]/)) {
-        const name = /^\s*name\s*=\s*"([^"]+)"/m.exec(block)?.[1];
-        const ver = /^\s*version\s*=\s*"([^"]+)"/m.exec(block)?.[1];
-        if (name && ver && !versions.has(name)) versions.set(name, ver);
+function cargoLockPath(root, toml) {
+    const local = join(root, 'Cargo.lock');
+    if (existsSync(local)) return local;
+    if (/^\s*\[workspace\]/m.test(toml) || existsSync(join(root, '.git'))) return;
+    // У пакетов из crates/* обычно общий Cargo.lock в корне workspace.
+    for (let dir = dirname(root); dir !== dirname(dir); dir = dirname(dir)) {
+        const manifest = safeReadText(join(dir, 'Cargo.toml'), 131072);
+        if (/^\s*\[workspace\]/m.test(manifest)) {
+            const lock = join(dir, 'Cargo.lock');
+            return existsSync(lock) ? lock : undefined;
+        }
+        if (existsSync(join(dir, '.git'))) break;
     }
-    return versions;
+}
+
+function parseCargoLockVersions(lockText, manifest) {
+    const owner = manifest.split(/^\s*\[package\]/m)[1]?.split(/^\s*\[/m, 1)[0] ?? '';
+    const ownerName = /^\s*name\s*=\s*["']([\w-]+)["']/m.exec(owner)?.[1];
+    const ownerVersion = /^\s*version\s*=\s*["']([^"']+)["']/m.exec(owner)?.[1];
+    const direct = new Map();
+    const versions = new Map();
+    for (const block of lockText.split(/^\s*\[\[package\]\]/m).slice(1)) {
+        const name = /^\s*name\s*=\s*"([\w-]+)"/m.exec(block)?.[1];
+        const ver = /^\s*version\s*=\s*"(\d[\w.+-]*)"/m.exec(block)?.[1];
+        if (!name || !ver) continue;
+        const source = /^\s*source\s*=\s*"([^"]+)"/m.exec(block)?.[1];
+        if (!versions.has(name)) versions.set(name, []);
+        versions.get(name).push({ ver, source });
+        if (name !== ownerName || source || (ownerVersion && ver !== ownerVersion)) continue;
+        // При нескольких версиях Cargo пишет в зависимостях пакета «имя версия».
+        const deps = /^\s*dependencies\s*=\s*\[([^\]]*)\]/m.exec(block)?.[1] ?? '';
+        for (const [, dep, version] of deps.matchAll(/"([\w-]+)(?: (\d[\w.+-]*))?(?: \([^"]+\))?"/g)) {
+            if (!direct.has(dep)) direct.set(dep, new Set());
+            if (version) direct.get(dep).add(version);
+        }
+    }
+    return { versions, direct };
 }
 
 function lookupRustCargo(root, symbol, pkgFilter = '') {
     const cargoHome = process.env.CARGO_HOME || join(homedir(), '.cargo');
     const regSrc = join(cargoHome, 'registry', 'src');
-    if (!existsSync(regSrc)) return [];
+    const toml = safeReadText(join(root, 'Cargo.toml'), 131072);
+    const lock = cargoLockPath(root, toml);
+    const { versions, direct } = parseCargoLockVersions(lock ? safeReadText(lock, 2097152) : '', toml);
+    if (lock && !versions.size) return ['Не удалось прочитать версии из Cargo.lock. Поиск по произвольной версии отключён.'];
 
-    const lockVersions = parseCargoLockVersions(safeReadText(join(root, 'Cargo.lock'), 2097152));
     const crates = [];
     if (pkgFilter) {
+        if (!/^[\w-]+$/.test(pkgFilter)) return [];
         const hyph = pkgFilter.replaceAll('_', '-');
         const under = pkgFilter.replaceAll('-', '_');
-        crates.push(pkgFilter, hyph, under, `${under}_core`, `${hyph}-core`);
+        const aliases = [pkgFilter, hyph, under];
+        if (lock) {
+            const exact = aliases.find(name => versions.has(name));
+            if (!exact) return [`Крейт ${pkgFilter} не найден в Cargo.lock этого проекта.`];
+            crates.push(exact);
+        } else crates.push(...aliases);
+        crates.push(`${under}_core`, `${hyph}-core`);
     } else {
-        const toml = safeReadText(join(root, 'Cargo.toml'), 131072);
+        crates.push(...direct.keys());
         for (const line of toml.split(/\r?\n/)) {
             if (/\bpath\s*=/.test(line)) continue;
             const m = /^\s*([A-Za-z0-9_-]+)\s*=/.exec(line);
@@ -927,10 +982,10 @@ function lookupRustCargo(root, symbol, pkgFilter = '') {
             if (!['name', 'version', 'edition', 'rust-version', 'publish', 'authors', 'license', 'description', 'workspace', 'features', 'default', 'members', 'resolver', 'opt-level', 'lto', 'codegen-units', 'debug', 'strip', 'panic'].includes(key)) {
                 crates.push(key);
                 const coreVariant = `${key.replaceAll('-', '_')}_core`;
-                if (lockVersions.has(coreVariant)) crates.push(coreVariant);
+                if (versions.has(coreVariant)) crates.push(coreVariant);
             }
         }
-        for (const lockName of lockVersions.keys()) {
+        for (const lockName of versions.keys()) {
             if (crates.length >= 120) break;
             crates.push(lockName);
         }
@@ -941,40 +996,50 @@ function lookupRustCargo(root, symbol, pkgFilter = '') {
         indices = readdirSync(regSrc)
             .filter(n => !/\.broken/i.test(n))
             .map(n => join(regSrc, n));
-    } catch { return []; }
+    } catch { /* Для указанного крейта ниже сообщаем, какой версии нет в кэше. */ }
 
     const results = [];
-    const seenDirs = new Set();
+    const local = lock ? [] : indices.flatMap(dir => {
+        try { return readdirSync(dir).map(name => join(dir, name)); }
+        catch { return []; }
+    });
     for (const rawCrate of [...new Set(crates)].slice(0, 80)) {
-        const exactVer = lockVersions.get(rawCrate);
-        for (const idxDir of indices) {
-            let crateDirs = [];
-            if (exactVer && existsSync(join(idxDir, `${rawCrate}-${exactVer}`))) {
-                crateDirs = [join(idxDir, `${rawCrate}-${exactVer}`)];
-            } else {
-                try {
-                    crateDirs = readdirSync(idxDir)
-                        .filter(n => n.startsWith(rawCrate + '-') && /^\d/.test(n.slice(rawCrate.length + 1)))
-                        .sort()
-                        .reverse()
-                        .slice(0, 1)
-                        .map(n => join(idxDir, n));
-                } catch {}
+        const requested = pkgFilter && rawCrate === crates[0];
+        let crateDirs;
+        if (lock) {
+            if (!versions.has(rawCrate)) continue;
+            const deps = direct.get(rawCrate);
+            const entries = versions.get(rawCrate).filter(item => !deps?.size || deps.has(item.ver));
+            if (entries.length !== 1) {
+                if (requested) return [`В Cargo.lock для ${rawCrate} неоднозначны версии или источники (${versions.get(rawCrate).map(x => x.ver).join(', ')}). Уточни пакет проекта.`];
+                continue;
             }
-            for (const cdir of crateDirs) {
-                if (seenDirs.has(cdir)) continue;
-                seenDirs.add(cdir);
-                const files = [];
-                walkCodeFiles(join(cdir, 'src'), cdir, files, 400);
-                for (const rsFile of files) {
-                    const raw = safeReadText(rsFile, 524288);
-                    if (!raw || !raw.includes(symbol)) continue;
-                    const hits = extractDeclarationSnippet(raw, symbol, '.rs', 26);
-                    for (const hit of hits) {
-                        const rel = relative(cdir, rsFile).replaceAll('\\', '/');
-                        results.push(`🦀 ${basename(cdir)}/${rel}:L${hit.line}\n${hit.snippet}`);
-                        if (results.length >= 3) return results;
-                    }
+            const [{ ver, source }] = entries;
+            if (source && !source.startsWith('registry+')) {
+                if (requested) return [`Крейт ${rawCrate} ${ver} из Cargo.lock не относится к реестру. Проверь исходники указанной зависимости.`];
+                continue;
+            }
+            crateDirs = indices.map(dir => join(dir, `${rawCrate}-${ver}`)).filter(dir => existsSync(join(dir, 'src')));
+            if (requested && !crateDirs.length) {
+                return [`Крейт ${rawCrate} ${ver} указан в Cargo.lock, но его исходники не найдены в локальном кэше Cargo.`];
+            }
+        } else {
+            crateDirs = local.filter(path => basename(path).startsWith(rawCrate + '-') &&
+                /^\d/.test(basename(path).slice(rawCrate.length + 1)))
+                .sort((a, b) => basename(b).localeCompare(basename(a), 'en', { numeric: true })).slice(0, 1);
+        }
+        for (const cdir of crateDirs) {
+            const files = [];
+            walkCodeFiles(join(cdir, 'src'), cdir, files, 400);
+            for (const rsFile of files) {
+                const raw = safeReadText(rsFile, 524288);
+                if (!raw || !raw.includes(symbol)) continue;
+                const hits = extractDeclarationSnippet(raw, symbol, '.rs', 26);
+                for (const hit of hits) {
+                    const rel = relative(cdir, rsFile).replaceAll('\\', '/');
+                    const note = lock ? '' : ' (нет Cargo.lock, версия из локального кэша)';
+                    results.push(`🦀 ${basename(cdir)}/${rel}:L${hit.line}${note}\n${hit.snippet}`);
+                    if (results.length >= 3) return results;
                 }
             }
         }

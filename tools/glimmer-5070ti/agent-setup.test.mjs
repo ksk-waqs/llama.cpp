@@ -27,7 +27,7 @@ async function fixture(t) {
     const installer = join(tmp, 'agent-setup.mjs');
     await fs.mkdir(source);
     await fs.mkdir(root);
-    for (const file of ['pi.mjs', 'agent-setup.mjs'])
+    for (const file of ['pi.mjs', 'profiles.mjs', 'hybrid.mjs', 'agent-setup.mjs'])
         await fs.copyFile(new URL(file, import.meta.url), join(tmp, file));
     for (const [name, value] of Object.entries(fixtures)) await fs.writeFile(join(source, name), value);
     const configure = local => fs.writeFile(models, '\uFEFF' + JSON.stringify({ providers: { 'glimmer-local': local } }) + '\r\n');

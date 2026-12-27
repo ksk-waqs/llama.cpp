@@ -1,24 +1,23 @@
-// У всех профилей одна основная модель, одинаковое окно, один слот и одинаковые настройки семплирования.
+import { customTargets } from './hybrid.mjs';
+
+// Сравнение вариантов весов проводится при одном и том же окне и настройках DFlash.
 const attention = {
     margin: 512, micro: 512, draftMicro: 128, draft: 7, layers: 'all', sampler: 'probabilistic',
     lazy: true, ffn: true,
 };
 const dense = '^blk[.][0-9]+[.]ffn_(up|gate|down)[.]weight$=CPU';
+const gsq = {
+    ...attention, draftMicro: 256, draft: 15, context: 131072, kv: 'q4_0',
+    prefetch: true, hybrid: true, gsq: true, leanDraft: true, vision: true, dflashFast: true,
+};
+// Один рабочий профиль для панели, консоли и Pi. Имена вариантов нужны стенду.
+export const defaultProfile = 'glimmer';
 export const profiles = {
-    gsq: {
-        margin: 512, micro: 512, draftMicro: 256, draft: 15, layers: 'all', sampler: 'probabilistic',
-        context: 131072, kv: 'q4_0',
-        lazy: true, ffn: true, prefetch: true, hybrid: true, gsq: true, leanDraft: true, vision: true, dflashFast: true,
-    },
-    gsq256: {
-        margin: 512, micro: 512, draftMicro: 256, draft: 15, layers: 'all', sampler: 'probabilistic',
-        context: 262144, kv: 'q4_0',
-        lazy: true, ffn: true, prefetch: true, hybrid: true, gsq: true, leanDraft: true, vision: true, dflashFast: true,
-    },
-    gsq32: {
-        margin: 512, micro: 512, draftMicro: 256, draft: 15, layers: 'all', sampler: 'probabilistic',
-        lazy: true, ffn: true, prefetch: true, hybrid: true, gsq: true, leanDraft: true, vision: true, dflashFast: true,
-    },
+    glimmer: { ...gsq, custom: 'custom11', context: 262144 },
+    gsq,
+    gsq256: { ...gsq, context: 262144 },
+    gsq32: { ...gsq, context: 32768, kv: 'q8_0' },
+    ...Object.fromEntries(Object.keys(customTargets).map(name => [name, { ...gsq, custom: name }])),
     lungo: {
         margin: 512, micro: 512, draftMicro: 256, draft: 15, layers: 'all', sampler: 'probabilistic',
         lazy: true, ffn: true, prefetch: true, hybrid: true, lungo: true, leanDraft: true, vision: true, dflashFast: true,
@@ -148,8 +147,16 @@ export function profile(name) {
     };
 }
 
+export function weightMode(name) {
+    const p = profile(name);
+    if (p.custom) return p.custom;
+    if (p.gsq) return 'gsq';
+    if (p.lungo) return 'lungo';
+    return p.hybrid ? 'espresso' : 'full';
+}
+
 // Переменные действуют только в дочерних процессах конкретного профиля.
-export function profileEnv(name, env) {
+export function profileEnv(name, env, { sharedBench = false } = {}) {
     const p = profile(name);
     if (p.studio) return {
         ...env, LLAMA_GLIMMER_STUDIO: '1', LLAMA_GLIMMER_MAP_FFN: '1', GGML_OP_OFFLOAD_MIN_BATCH: '1',
@@ -160,7 +167,8 @@ export function profileEnv(name, env) {
         LLAMA_GLIMMER_FIT_FFN: '1',
         GGML_OP_OFFLOAD_MIN_BATCH: p.mapped ? '32' : '4',
         ...(p.prefetch && { LLAMA_GLIMMER_PREFETCH: '1' }),
-        ...(p.mapped && { LLAMA_GLIMMER_MAP_FFN: '1' }),
+        ...((p.mapped || sharedBench) && { LLAMA_GLIMMER_MAP_FFN: '1' }),
+        ...(p.gsq && p.vision && { LLAMA_GLIMMER_MAP_VISION: '1' }),
         ...(p.dflashFast && {
             LLAMA_ISWA_F16_SWA: '1',
             LLAMA_DFLASH_SWA_BOUND: '1',
@@ -178,19 +186,29 @@ function iniPath(path) {
     return path.replaceAll('\\', '/');
 }
 
-export function preset(name, weights, additionalMiB = 0) {
-    const p = profile(name);
-    if (!Number.isSafeInteger(additionalMiB) || additionalMiB < 0) throw Error('Invalid fit margin');
-    const modelPath = (p.gsq && weights.gsq) ? weights.gsq
+export function profileFiles(p, weights) {
+    const model = p.custom ? weights[p.custom]
+        : (p.gsq && weights.gsq) ? weights.gsq
         : (p.lungo && weights.lungo) ? weights.lungo
         : (p.hybrid && weights.espresso) ? weights.espresso : weights.model;
-    const draftPath = (p.leanDraft && weights.leanDraft) ? weights.leanDraft : weights.draft;
-    const useVision = Boolean(p.vision && weights.mmproj);
+    const draft = (p.leanDraft && weights.leanDraft) ? weights.leanDraft : weights.draft;
+    if (p.custom && (!model || !weights.leanDraft || !weights.mmproj)) {
+        throw Error('Для ' + p.name + ' нужны собственные веса, DFlash Lean и проектор зрения');
+    }
+    return { model, ...(p.draft && { draft }), ...(p.vision && weights.mmproj && { mmproj: weights.mmproj }),
+        ...(weights.refusal ? { refusal: weights.refusal } : weights.lora && { lora: weights.lora }),
+        ...(weights.cvec && { cvec: weights.cvec }) };
+}
+
+export function preset(name, weights, additionalMiB = 0, { sharedBench = false } = {}) {
+    const p = profile(name);
+    if (!Number.isSafeInteger(additionalMiB) || additionalMiB < 0) throw Error('Invalid fit margin');
+    const { model: modelPath, draft: draftPath, mmproj } = profileFiles(p, weights);
     const cacheRam = p.context >= 131072 ? 8192 : 4096;
     const minStep = p.context >= 131072 ? 16384 : 8192;
     const options = {
         model: iniPath(modelPath), 'load-on-startup': true, 'load-mode': 'none',
-        ...(useVision ? { mmproj: iniPath(weights.mmproj), 'mmproj-offload': false } : { 'no-mmproj': true }),
+        ...(mmproj ? { mmproj: iniPath(mmproj), 'mmproj-offload': false } : { 'no-mmproj': true }),
         // В журнале уровня 3 отсутствуют информация о слоях и сообщения загрузчика GGML.
         verbosity: 4, 'cors-origins': 'http://127.0.0.1:9931',
         parallel: 1, 'ctx-size': p.context, fit: 'on', 'fit-target': p.margin + additionalMiB, metrics: true, timeout: 7200,
@@ -210,6 +228,12 @@ export function preset(name, weights, additionalMiB = 0) {
     if (weights?.cvec) options['control-vector'] = iniPath(weights.cvec);
     if (weights?.slotCache && !p.studio) options['slot-save-path'] = iniPath(weights.slotCache);
     if (p.lazy) options['lazy-mode'] = 'on';
+    // Для отдельного сравнения на занятой карте хостовые FFN читаются из файла.
+    // Без второго кэша промптов запуск не резервирует ещё до 8 ГиБ.
+    if (sharedBench) {
+        if (!p.gsq || p.context !== 131072) throw Error('Общий стенд требует GSQ 128K');
+        Object.assign(options, { 'cache-ram': 0, 'ctx-checkpoints': 0, threads: 6, 'threads-batch': 6 });
+    }
     // Раскладка на старте фиксирована. Дополнительные копии весов можно освободить
     // без изменения графа. У активного слота остаётся кэш префикса и четыре снимка.
     if (p.studio) Object.assign(options, {

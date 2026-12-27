@@ -7,7 +7,7 @@ import test from 'node:test';
 import { checkResult, codeFile, commandInfo, commandList, discoverChecks, fingerprint, harmless, requestedCommands } from './agent/checks.mjs';
 import { compactSkills, instruct, local, preferences, preserveQwenPrefix, project, rememberQwenSession } from './agent/context.mjs';
 import { buildRepoMap, clearKnowledgeCache, compactCommandOutput, detectProjectStack, filterSkillsForProject, jitHintForFile, lookupApi, projectBrief, quickLintFile } from './agent/knowledge.mjs';
-import { begin, decide, record, repair, restore, reviewing, startCall, type } from './agent/task.mjs';
+import { begin, decide, record, repair, repairPrompt, restore, reviewing, startCall, type } from './agent/task.mjs';
 import { verified } from './agent/stream.mjs';
 
 function directory(t) {
@@ -250,6 +250,37 @@ test('Повторный запрос после успеха требует с�
     assert.equal(outcome(again,root),'pass');
 });
 
+test('Описание сбоя и последовательность действий не добавляют лишнюю сборку или тесты', t => {
+    const root = directory(t);
+    for (const prompt of [
+        'После сборки пропадает код ошибки. Проверь через node --test.',
+        'После сборки запусти тесты.', 'Запусти тесты после сборки проекта.',
+        'Run the tests after the build.', 'Запусти после правок все тесты.',
+    ]) {
+        const task = begin(user(prompt));
+        assert.equal(task.target.tests, true, prompt);
+        assert.equal(task.target.build, false, prompt);
+        check(task, root);
+        assert.equal(outcome(task, root), 'pass', prompt);
+    }
+    for (const prompt of ['После тестов запусти сборку.', 'Тесты сломаны. Запусти npm run build.']) {
+        const task = begin(user(prompt));
+        assert.equal(task.target.tests, false, prompt);
+        assert.equal(task.target.build, true, prompt);
+        check(task, root, 'npm run build');
+        assert.equal(outcome(task, root, 'Сборка прошла.'), 'pass', prompt);
+    }
+    for (const prompt of ['Прогони тесты и сборку.', 'Проверь сборку и тесты.', 'Запусти node --test и сборку.']) {
+        const task = begin(user(prompt));
+        assert.equal(task.target.tests, true, prompt);
+        assert.equal(task.target.build, true, prompt);
+        check(task, root);
+        assert.equal(outcome(task, root), 'retry', prompt);
+        check(task, root, 'npm run build');
+        assert.equal(outcome(task, root), 'pass', prompt);
+    }
+});
+
 test('Просмотр README и запуск тестов не доказывают сборку', t => {
     const root = directory(t);
     const task = begin(user('Запусти сборку проекта.'));
@@ -320,6 +351,89 @@ test('Указанный пакет и набор нельзя заменить 
     check(task,root,'cd ui && npm test');
     assert.equal(outcome(task,root),'pass');
     assert.deepEqual(requestedCommands('Запусти node test.mjs до и после правки.'),['node test.mjs']);
+});
+
+test('Бесконтрольный переход в каталог не подтверждает тесты даже при зелёном выводе из корня', t => {
+    const root = directory(t);
+    for (const [tool, cd] of [['bash', 'cd'], ['powershell', 'Set-Location']]) {
+        const command = `${cd} nonexistent; node --test`;
+        const task = begin(user('Запусти тесты.'));
+        call(task, root, tool, { command }, { structuredContent: {
+            exit_code: 0, output: 'nonexistent: Cannot find path\nok 1 - only-root\n# tests 1\n# pass 1\n# fail 0',
+        } });
+        assert.equal(outcome(task, root, 'Тесты прошли.'), 'retry');
+        assert.deepEqual(task.checks, []);
+        assert.deepEqual(task.before, []);
+        assert.deepEqual(commandList(command + ' && npm run build'), []);
+        assert.deepEqual(commandList(command + '; if ($LASTEXITCODE -eq 0) { npm run build }'), []);
+        check(task, root);
+        assert.equal(outcome(task, root, 'Тесты прошли.'), 'pass');
+    }
+});
+
+test('Команды в корне и в пакете проверяются раздельно, в том числе без кавычек в поручении', t => {
+    const root = directory(t);
+    mkdirSync(join(root, 'ui'));
+    const main = begin(user('Запусти node --test.'));
+    check(main, root, 'cd ui && node --test');
+    assert.equal(outcome(main, root), 'retry');
+    check(main, root);
+    assert.equal(outcome(main, root), 'pass');
+    for (const prompt of ['Запусти cd ui && node --test.', 'Выполни «Set-Location ui; node --test».']) {
+        const sub = begin(user(prompt));
+        assert.deepEqual(sub.target.commands, ['cd ui && node --test']);
+        check(sub, root);
+        assert.equal(outcome(sub, root), 'retry');
+        check(sub, root, 'Set-Location ui && node --test');
+        assert.equal(outcome(sub, root), 'pass');
+    }
+});
+
+test('Повторная проверка указывает нужный каталог и не запрещает запустить ту же команду', t => {
+    const root = directory(t);
+    writeFileSync(join(root, 'package.json'), '{"scripts":{"test":"node --test"}}');
+    const task = begin(user('Только чтение. Запусти «cd ui && node --test».'));
+    check(task, root);
+    const decision = decide(task, root, 'Тесты прошли.');
+    assert.equal(decision.outcome, 'retry');
+    const hint = repairPrompt(task, root, decision.issue);
+    assert.match(hint, /«cd ui && node --test»/);
+    assert.match(hint, /Файлы проекта не изменяй/);
+    assert.doesNotMatch(hint, /Не повторяй|npm test/);
+    assert.equal(outcome(task, root), 'retry');
+    const implicit = begin(user('Исправь кнопку и доведи тесты до зелёного состояния.'));
+    assert.match(repairPrompt(implicit, root, 'проверка устарела'), /npm test/);
+    assert.doesNotMatch(repairPrompt(implicit, root, 'не удалось изменить файл'), /npm test/);
+});
+
+test('Путь с пробелами сохраняется во всей цепочке и в проверке до правок', t => {
+    const root = directory(t);
+    mkdirSync(join(root, 'Пакет UI'));
+    const compound = 'Set-Location -LiteralPath "Пакет UI" && node --test && npm run build';
+    assert.deepEqual(commandList(compound).map(c => c.dir), ['Пакет UI', 'Пакет UI']);
+    assert.deepEqual(commandList(compound.replace(' && ', '; ')), []);
+    assert.deepEqual(commandList('cd "$HOME" && node --test'), []);
+    const task = begin(user('Исправь main.js. Запусти «cd "Пакет UI" && node --test» до и после правки.'));
+    check(task, root, "cd 'Пакет UI' && node --test");
+    assert.deepEqual(task.before, ['cd "Пакет UI" && node --test']);
+    write(task, root, 'main.js', 'export const x = 1');
+    assert.equal(outcome(task, root), 'retry');
+    check(task, root, 'Set-Location -LiteralPath "./Пакет UI/" && node --test');
+    assert.equal(outcome(task, root), 'pass');
+});
+
+test('До правок не засчитывается провал перехода, но засчитывается провал запущенных тестов', t => {
+    const root = directory(t);
+    const command = 'cd ui && node --test';
+    const task = begin(user('Исправь main.js. Запусти «cd ui && node --test» до и после правки.'));
+    check(task, root, command, 1, 'cd: ui: no such directory');
+    assert.deepEqual(task.before, []);
+    mkdirSync(join(root, 'ui'));
+    check(task, root, command, 1, 'not ok 1 - regression\n# tests 1\n# pass 0\n# fail 1');
+    assert.deepEqual(task.before, [command]);
+    write(task, root, 'main.js', 'export const x = 1');
+    check(task, root, command);
+    assert.equal(outcome(task, root), 'pass');
 });
 
 test('Количество тестов в отчёте сверяется с однозначным итогом TAP', t => {
@@ -586,6 +700,38 @@ test('Возврат к исходному содержимому в конце 
     write(snapshot,root,'app.js','fixed');
     check(snapshot,root,'npm test');
     assert.equal(outcome(snapshot,root),'pass');
+});
+
+test('Удалённый черновик внутри проекта не мешает подтвердить оставшуюся правку повторным тестом', t => {
+    const root = directory(t);
+    writeFileSync(join(root, 'app.js'), 'original');
+    const task = begin(user('Исправь app.js и запусти node --test.'));
+    write(task, root, 'app.js', 'edit');
+    write(task, root, 'scratch.mjs', 'temporary');
+    check(task, root);
+    assert.equal(outcome(task, root), 'pass');
+    rmSync(join(root, 'scratch.mjs'));
+    assert.equal(outcome(task, root), 'retry');
+    check(task, root);
+    assert.equal(outcome(task, root), 'pass');
+    writeFileSync(join(root, 'scratch.mjs'), 'different');
+    assert.equal(outcome(task, root), 'retry');
+    rmSync(join(root, 'scratch.mjs'));
+    writeFileSync(join(root, 'app.js'), 'original');
+    check(task, root);
+    assert.equal(outcome(task, root), 'retry');
+});
+
+test('Удаление единственного нового или уже существовавшего файла не подтверждает исправление', t => {
+    const root = directory(t);
+    for (const existed of [false, true]) {
+        if (existed) writeFileSync(join(root, 'app.js'), 'original');
+        const task = begin(user('Исправь app.js и запусти node --test.'));
+        write(task, root, 'app.js', 'edit');
+        rmSync(join(root, 'app.js'));
+        check(task, root);
+        assert.equal(outcome(task, root), 'retry');
+    }
 });
 
 test('После отмены всех правок извне нет подтверждения даже с повторным запуском', t => {
@@ -1019,8 +1165,10 @@ test('JIT-памятки всплывают один раз на стек, а м
 
 test('PowerShell-связки с проверкой LASTEXITCODE, прямые раннеры pnpm и сжатие длинных логов сборки', t => {
     const root = directory(t);
-    assert.equal(commandInfo('cd ui; pnpm test')?.key, 'ui / pnpm test');
-    assert.equal(commandInfo('Set-Location ui; pnpm vitest run')?.tests, true);
+    assert.equal(commandInfo('cd ui; pnpm test'), undefined);
+    assert.equal(commandInfo('Set-Location ui; pnpm vitest run'), undefined);
+    assert.equal(commandInfo('cd ui && pnpm test')?.key, 'ui / pnpm test');
+    assert.equal(commandInfo('Set-Location ui && pnpm vitest run')?.tests, true);
     assert.equal(commandInfo('pnpm svelte-check')?.tests, false);
     assert.equal(commandInfo('.\\Glimmer.cmd check')?.tests, false);
     assert.equal(commandInfo('node E:/DEV/skills/skills/svelte-ui-craft/scripts/shot-ui.mjs http://127.0.0.1:4173 .tmp')?.tests, false);
@@ -1094,4 +1242,125 @@ test('buildRepoMap и lookupApi читают Svelte 5, локальные .d.ts 
     assert.match(lookupApi(root, { symbol: '$derived' }), /Встроенный примитив Svelte 5/);
     assert.match(lookupApi(root, { symbol: 'DemoConfig' }), /readonly endpoint: string/);
     assert.match(lookupApi(root, { symbol: 'FakeScreenExtractor', query: 'COOKING' }), /FLAG_COOKING = 7/);
+});
+
+test('При сжатии сохраняются источник, код и начало длинной ошибки, в том числе на границе фрагмента', () => {
+    const diagnostic = 'src/render.ts(42,3): \x1b[31merror TS2345:\x1b[0m Argument of type ' + 'X'.repeat(400);
+    for (const n of [4570, 8200, 9700]) {
+        const log = 'A'.repeat(n) + '\r\n' + diagnostic + '\r\n' + 'B'.repeat(20000 - n) + '\nSummary';
+        const compacted = compactCommandOutput(log);
+        assert.ok(compacted.length <= 16384);
+        assert.match(compacted, /src\/render\.ts\(42,3\): error TS2345: Argument of type/);
+        assert.doesNotMatch(compacted, /без маркеров ошибок/);
+        assert.match(compacted, /Summary$/);
+    }
+    const longPath = 'src/' + 'module/'.repeat(90) + 'solver.cs(17,8): error CS0103: Unknown name';
+    const compacted = compactCommandOutput(['A'.repeat(10000), longPath, 'B'.repeat(10000)].join('\n'), 1200);
+    assert.match(compacted, /solver\.cs\(17,8\): error CS0103: Unknown name/);
+});
+
+test('Заголовки, ошибки и выдержки всегда укладываются в бюджет вывода', () => {
+    const manyErrors = Array.from({ length: 36 }, (_, i) => `src/x.ts(${i},2): error TS1234: ` + 'a'.repeat(200));
+    const log = ['Начало', 'X'.repeat(8500), ...manyErrors, 'Y'.repeat(8500), 'Итог'].join('\n');
+    for (const limit of [0, 1, 7, 64, 128, 300, 1000, 4000, 16384]) {
+        const compacted = compactCommandOutput(log, limit);
+        assert.ok(compacted.length <= limit, `лимит ${limit}, получено ${compacted.length}`);
+        if (limit >= 64) assert.match(compacted, /error TS1234/);
+        if (limit >= 1000) {
+            assert.match(compacted, /^Начало/);
+            assert.match(compacted, /Итог$/);
+        }
+    }
+    const nearLimit = 'Compiling dependency\n'.repeat(20) + 'a'.repeat(199) + '\nerror TS2345: Unexpected type';
+    const filtered = compactCommandOutput(nearLimit, 230);
+    assert.ok(filtered.length <= 230);
+    assert.match(filtered, /error TS2345: Unexpected type$/);
+    assert.equal(compactCommandOutput('a\nb', 3), 'a\nb');
+});
+
+function cargoFixture(t) {
+    const root = directory(t);
+    const home = directory(t);
+    const old = process.env.CARGO_HOME;
+    process.env.CARGO_HOME = home;
+    t.after(() => {
+        if (old === undefined) delete process.env.CARGO_HOME;
+        else process.env.CARGO_HOME = old;
+    });
+    writeFileSync(join(root, 'Cargo.toml'), '[package]\nname = "demo"\nversion = "1.0.0"\n[dependencies]\nriver = "0.11"\n');
+    function install(version, field, index = 'a') {
+        const src = join(home, 'registry', 'src', index, 'river-' + version, 'src');
+        mkdirSync(src, { recursive: true });
+        writeFileSync(join(src, 'lib.rs'), `pub struct Water { pub ${field}: u32 }\n`);
+    }
+    const lock = (versions, other = '') => writeFileSync(join(root, 'Cargo.lock'), other +
+        versions.map(v => `[[package]]\nname = "river"\nversion = "${v}"\n`).join('\n'));
+    const search = (dir = root, pkg = 'river') => lookupApi(dir, { symbol: 'Water', package: pkg });
+    return { root, install, lock, search };
+}
+
+test('api_lookup ищет только зафиксированный крейт во всех каталогах реестров', t => {
+    const { install, lock, search, root } = cargoFixture(t);
+    lock(['0.11.0']);
+    assert.match(search(), /river.*0\.11\.0/);
+    install('0.9.0', 'retired');
+    install('0.10.0', 'old');
+    const unavailable = search();
+    assert.match(unavailable, /Cargo\.lock/);
+    assert.match(unavailable, /0\.11\.0/);
+    assert.doesNotMatch(unavailable, /pub struct Water/);
+    assert.doesNotMatch(search(root, ''), /pub struct Water/);
+    install('0.11.0', 'current', 'b');
+    for (const result of [search(), search(root, '')]) {
+        assert.match(result, /river-0\.11\.0\/src\/lib.rs/);
+        assert.match(result, /pub current/);
+        assert.doesNotMatch(result, /retired|pub old/);
+    }
+});
+
+test('api_lookup различает версии в общем Cargo.lock по зависимостям пакета', t => {
+    const { root, install, lock, search } = cargoFixture(t);
+    install('0.9.0', 'retired');
+    install('0.11.0', 'current');
+    const versions = ['0.9.0', '0.11.0'];
+    const demo = '[[package]]\nname = "demo"\nversion = "1.0.0"\ndependencies = [\n "river 0.11.0",\n]\n';
+    lock(versions, demo);
+    assert.match(search(), /pub current/);
+    assert.doesNotMatch(search(), /retired/);
+    const member = join(root, 'crates', 'view');
+    mkdirSync(member, { recursive: true });
+    writeFileSync(join(root, 'Cargo.toml'), '[workspace]\nmembers = ["crates/view"]\n');
+    writeFileSync(join(member, 'Cargo.toml'), '[package]\nname = "view"\nversion = "1.0.0"\n');
+    lock(versions, demo + '[[package]]\nname = "view"\nversion = "1.0.0"\ndependencies = ["river 0.9.0"]\n');
+    assert.match(search(member), /pub retired/);
+    assert.doesNotMatch(search(member), /current/);
+    const ambiguous = search();
+    assert.match(ambiguous, /0\.9\.0/);
+    assert.match(ambiguous, /0\.11\.0/);
+    assert.doesNotMatch(ambiguous, /pub struct Water/);
+});
+
+test('Без Cargo.lock локальные версии сравниваются по числам с явной оговоркой', t => {
+    const { install, search } = cargoFixture(t);
+    install('0.9.0', 'retired');
+    install('0.10.0', 'recent', 'b');
+    const result = search();
+    assert.match(result, /Cargo\.lock/);
+    assert.match(result, /pub recent/);
+    assert.doesNotMatch(result, /retired/);
+});
+
+test('Нечитаемый Cargo.lock, отсутствующий крейт или зависимость из Git не подменяются реестром', t => {
+    const { root, install, search } = cargoFixture(t);
+    install('0.11.0', 'registryCopy');
+    for (const lock of [
+        'version = 4\n',
+        '[[package]]\nname = "other"\nversion = "1.0.0"\n',
+        '[[package]]\nname = "river"\nversion = "0.11.0"\nsource = "git+https://example.invalid/river#abc"\n',
+    ]) {
+        writeFileSync(join(root, 'Cargo.lock'), lock);
+        const result = search();
+        assert.match(result, /Cargo\.lock/);
+        assert.doesNotMatch(result, /registryCopy/);
+    }
 });

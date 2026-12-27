@@ -4,7 +4,8 @@ import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { mkdtemp, mkdir, writeFile, readFile, rm } from 'node:fs/promises';
-import { refusalVector, resolveOptionalCvec, resolveWeight, uncensored, visionProjector } from './weights.mjs';
+import { leanDrafter, refusalVector, resolveCustom, resolveOptionalCvec, resolveWeight, uncensored, visionProjector } from './weights.mjs';
+import { customTargets, selectProjections } from './hybrid.mjs';
 
 const body = Buffer.from('GGUFtest');
 const cacheName = 'models--unsloth--Muse-Glimmer-1.5-30B-GGUF';
@@ -14,6 +15,49 @@ const spec = {
   bytes: body.length, sha256: createHash('sha256').update(body).digest('hex'),
 };
 const noNetwork = () => assert.fail('Unexpected network access');
+
+test('Lean лежит локально в dflash, а в репозитории и снимке HF — в корне', async t => {
+  const { env } = await setup(t);
+  const lean = { ...leanDrafter, bytes: body.length, sha256: spec.sha256 };
+  assert.equal(lean.filename, 'dflash/' + lean.remoteFilename);
+  const local = await resolveWeight(lean, env, async (url, part) => {
+    assert.equal(url, 'https://huggingface.co/' + lean.repo + '/resolve/' + lean.revision + '/' + lean.remoteFilename);
+    await put(part);
+  });
+  assert.equal(local, join(env.GLIMMER_WEIGHTS, lean.filename));
+  const cached = join(env.LLAMA_CACHE, 'models--' + lean.repo.replace('/', '--'), 'snapshots', lean.revision, lean.remoteFilename);
+  await put(cached);
+  assert.equal(await resolveWeight(lean, { ...env, GLIMMER_WEIGHTS: join(env.GLIMMER_WEIGHTS, 'new') }, noNetwork), cached);
+});
+
+test('сборка выбирает только низкобитные проекции и не заменяет K/V или IQ2_XS в FFN', () => {
+  const tensors = [
+    { name: 'blk.8.ffn_down.weight', type: 16 }, { name: 'blk.9.ffn_gate.weight', type: 29 },
+    { name: 'blk.1.attn_q.weight', type: 19 }, { name: 'blk.0.attn_gate.weight', type: 17 },
+    { name: 'blk.49.attn_output.weight', type: 16 }, { name: 'blk.1.ffn_gate.weight', type: 17 },
+    { name: 'blk.9.attn_k.weight', type: 16 }, { name: 'blk.9.attn_v.weight', type: 16 },
+    { name: 'blk.9.attn_q.scale', type: 16 }, { name: 'blk.10.ffn_gate.weight', type: 18 },
+  ];
+  assert.deepEqual(selectProjections(tensors, 11), tensors.slice(0, 2));
+  assert.deepEqual(selectProjections(tensors, 58), tensors.slice(0, 5));
+  assert.throws(() => selectProjections(tensors, 73));
+});
+
+test('собственная сборка работает офлайн, не портит файлы и не заменяет неверный GGUF', async t => {
+  const { env } = await setup(t);
+  env.GLIMMER_OFFLINE = '1';
+  const custom = { ...customTargets.custom11, bytes: body.length, sha256: spec.sha256 };
+  const path = join(env.GLIMMER_WEIGHTS, custom.filename);
+  await assert.rejects(resolveCustom(custom, env), /GLIMMER_OFFLINE/);
+  await assert.rejects(readFile(path + '.part'), { code: 'ENOENT' });
+  await put(path + '.part', body);
+  await assert.rejects(resolveCustom(custom, env), /Сборка/);
+  assert.deepEqual(await readFile(path + '.part'), body);
+  await put(path, Buffer.alloc(body.length));
+  await assert.rejects(resolveCustom(custom, env), /SHA-256/);
+  await put(path);
+  assert.equal(await resolveCustom(custom, env), path);
+});
 
 async function setup(t) {
   const root = await mkdtemp(join(tmpdir(), 'glimmer weights-'));

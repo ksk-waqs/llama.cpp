@@ -1285,6 +1285,16 @@ private:
 
     int64_t t_last_load_progress_ms = 0;
 
+    void init_prompt_cache_disk() {
+        const size_t limit_size = 1024ull*1024ull*(params_base.cache_disk_max_size_mib < 0 ? 0 : params_base.cache_disk_max_size_mib);
+        const auto id_tgt = llama_state_seq_compat_id(ctx_tgt);
+        const auto id_dft = ctx_dft ? std::optional<uint64_t>(llama_state_seq_compat_id(ctx_dft)) : std::nullopt;
+        prompt_cache->disk = std::make_unique<server_prompt_cache_disk>(
+                params_base.cache_disk_path, server_prompt_cache_disk_compat(params_base, id_tgt, id_dft), limit_size, mctx != nullptr);
+        prompt_cache->disk->min_tokens = params_base.cache_disk_min_tokens;
+        prompt_cache->disk->lora       = params_base.lora_adapters;
+    }
+
     // keeps the prompts for the next start, the idle slots included
     void flush_prompt_cache() {
         if (!prompt_cache || !prompt_cache->disk) {
@@ -1854,16 +1864,8 @@ private:
             prompt_cache = std::make_unique<server_prompt_cache>(params_base.cache_ram_mib, n_ctx);
 
             if (!params_base.cache_disk_path.empty()) {
-                const size_t limit_size = 1024ull*1024ull*(params_base.cache_disk_max_size_mib < 0 ? 0 : params_base.cache_disk_max_size_mib);
-
                 SRV_WRN("%s", "--cache-disk is experimental, its behavior and file format can change in the future\n");
-
-                const auto id_tgt = llama_state_seq_compat_id(ctx_tgt);
-                const auto id_dft = ctx_dft ? std::optional<uint64_t>(llama_state_seq_compat_id(ctx_dft)) : std::nullopt;
-                prompt_cache->disk = std::make_unique<server_prompt_cache_disk>(
-                        params_base.cache_disk_path, server_prompt_cache_disk_compat(params_base, id_tgt, id_dft), limit_size, mctx != nullptr);
-                prompt_cache->disk->min_tokens = params_base.cache_disk_min_tokens;
-                prompt_cache->disk->lora       = params_base.lora_adapters;
+                init_prompt_cache_disk();
             }
         } else {
             SRV_TRC("%s", "prompt cache is disabled - use `--cache-ram N` to enable it\n");
@@ -3785,16 +3787,35 @@ private:
                     for (size_t i = 0; i < new_loras.size(); ++i) {
                         SRV_TRC("set lora adapter idx=%zu scale=%f\n", i, new_loras[i].scale);
                     }
-                    // TODO @ngxson : make lora_adapters a dedicated member of server_context
-                    params_base.lora_adapters = new_loras;
                     if (!params_base.refusal_vector_path.empty()) {
-                        const int ablate_id = (int) params_base.lora_adapters.size();
+                        const int ablate_id = (int) new_loras.size();
                         const auto it = task.set_lora.find(ablate_id);
                         const float new_scale = (it != task.set_lora.end()) ? it->second : 0.0f;
-                        params_base.refusal_vector_scale = new_scale;
-                        llama_set_adapter_cvec_ablate_scale(ctx_tgt, new_scale);
-                        SRV_INF("set refusal directional ablation scale=%f\n", new_scale);
+                        if (new_scale != params_base.refusal_vector_scale) {
+                            // Вектор применяется ко всему контексту. Незавершённые запросы должны
+                            // закончить работу с прежним масштабом, включая проверку черновика.
+                            if (std::any_of(slots.begin(), slots.end(), [](const server_slot & s) { return s.is_processing(); })) {
+                                send_error(task, "Finish the active request before switching editions", ERROR_TYPE_UNAVAILABLE);
+                                break;
+                            }
+                            if (llama_set_adapter_cvec_ablate_scale(ctx_tgt, new_scale) != 0) {
+                                send_error(task, "Failed to set refusal vector scale", ERROR_TYPE_INVALID_REQUEST);
+                                break;
+                            }
+                            params_base.refusal_vector_scale = new_scale;
+                            for (auto & slot : slots) {
+                                slot.prompt_clear();
+                            }
+                            if (prompt_cache) {
+                                prompt_cache->states.clear();
+                                if (prompt_cache->disk) {
+                                    init_prompt_cache_disk();
+                                }
+                            }
+                            SRV_INF("set refusal directional ablation scale=%f, cleared cached prompts\n", new_scale);
+                        }
                     }
+                    params_base.lora_adapters = new_loras;
                     auto res = std::make_unique<server_task_result_apply_lora>();
                     res->id = task.id;
                     queue_results.send(std::move(res));

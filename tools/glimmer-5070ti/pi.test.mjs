@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { accountPath, configure } from './pi.mjs';
+import { defaultProfile, profile } from './profiles.mjs';
 
 async function fixture(t) {
     const root = await mkdtemp(join(tmpdir(), 'glimmer-pi-settings-'));
@@ -18,6 +19,26 @@ test('каталог Pi в Windows не зависит от текущего д�
     for (const path of ['\\pi\\agent', '/pi/agent', 'C:pi']) assert.throws(() => accountPath(path), /absolute/);
     assert.equal(accountPath('/mnt/d/agent'), 'D:\\agent');
     assert.equal(accountPath('\\\\host\\share\\agent'), '\\\\host\\share\\agent');
+});
+
+test('окно Pi совпадает с запущенным Glimmer и не меняет параметры Qwen4', async t => {
+    const { account, backups, models, settings } = await fixture(t);
+    for (const size of [131072, 262144, 32768, 131072]) {
+        await configure(account, backups, size);
+        const data = JSON.parse(await readFile(models, 'utf8')).providers['glimmer-local'].models;
+        assert.deepEqual(data.map(m => [m.id, m.contextWindow, m.maxTokens]), [
+            ['glimmer-df', size, 16384], ['qwen4-unbound', 262144, 16384],
+        ]);
+        const overrides = JSON.parse(await readFile(settings, 'utf8')).compaction.modelOverrides;
+        const { reserveTokens, keepRecentTokens } = overrides['glimmer-local/glimmer-df'];
+        assert.equal(reserveTokens, data[0].maxTokens);
+        assert.ok(reserveTokens + keepRecentTokens < size);
+        assert.equal(keepRecentTokens, { 32768: 8192, 131072: 24576, 262144: 32768 }[size]);
+        assert.deepEqual(overrides['glimmer-local/qwen4-unbound'], { reserveTokens: 16384, keepRecentTokens: 32768 });
+    }
+    const saved = await readFile(models, 'utf8');
+    await assert.rejects(configure(account, backups, 65536), /размер окна/);
+    assert.equal(await readFile(models, 'utf8'), saved);
 });
 
 test('чистый профиль и повторный запуск не создают резервных копий', async t => {
@@ -108,7 +129,7 @@ test('обновляет тюнингованные параметры glimmer-l
     }));
     await configure(account, backups);
     const updated = JSON.parse(await readFile(models, 'utf8'));
-    assert.equal(updated.providers['glimmer-local'].models[0].contextWindow, 131072);
+    assert.equal(updated.providers['glimmer-local'].models[0].contextWindow, profile(defaultProfile).context);
 
     await writeFile(models, JSON.stringify({
         providers: {

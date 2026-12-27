@@ -631,6 +631,10 @@ std::string server_prompt_cache_disk_compat(const common_params & params, uint64
     }
     compat_add(buf, params.control_vector_layer_start);
     compat_add(buf, params.control_vector_layer_end);
+    if (!params.refusal_vector_path.empty()) {
+        compat_add_file(buf, params.refusal_vector_path);
+        compat_add(buf, params.refusal_vector_scale);
+    }
 
     compat_add(buf, (uint8_t) params.swa_full);
 

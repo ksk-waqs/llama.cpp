@@ -79,6 +79,7 @@ struct common_dflash2_echo {
 
     std::unordered_map<uint64_t, std::vector<int32_t>> places;
     std::vector<llama_token> text;
+    size_t pending_append = 0;
 
     static uint64_t pair_of(llama_token a, llama_token b) {
         return ((uint64_t) (uint32_t) a << 32) | (uint32_t) b;
@@ -87,42 +88,31 @@ struct common_dflash2_echo {
     void reset() {
         places.clear();
         text.clear();
+        pending_append = 0;
     }
 
-    // Инкрементально дописывает новые токены за O(число новых токенов).
-    // При смене запроса или откате истории перестраивает таблицу.
+    // До следующего раунда в историю войдут принятые токены и один токен основной модели.
+    void accept(uint16_t n_accepted) {
+        pending_append = (size_t) n_accepted + 1;
+    }
+
     void follow(const llama_tokens & prompt, llama_token id_last) {
         const size_t total = prompt.size() + (id_last != LLAMA_TOKEN_NULL ? 1 : 0);
         auto at_new = [&](size_t idx) -> llama_token {
             return idx < prompt.size() ? prompt[idx] : id_last;
         };
 
-        size_t same = 0;
-        if (!text.empty() && text.size() <= total) {
-            // Быстрая проверка хвоста текущего контекста без линейного обхода всего окна 128K.
-            const size_t check_tail = std::min<size_t>(text.size(), 16);
-            bool tail_ok = (text[0] == at_new(0)) && (text[text.size() / 2] == at_new(text.size() / 2));
-            for (size_t k = 0; tail_ok && k < check_tail; ++k) {
-                const size_t pos = text.size() - 1 - k;
-                if (text[pos] != at_new(pos)) {
-                    tail_ok = false;
-                }
-            }
-            if (tail_ok) {
-                same = text.size();
-            }
+        // Пропускаем сравнение префикса 128K только для очередного подтверждённого
+        // дописывания в том же запросе. При откате или замене сверяем все токены.
+        const size_t appended = std::exchange(pending_append, 0);
+        const bool append_only = appended > 0 && text.size() + appended == total;
+        if (!text.empty() && (text.size() > total ||
+                              text.back() != at_new(text.size() - 1) ||
+                              (!append_only && !std::equal(text.begin(), text.end() - 1, prompt.begin())))) {
+            reset();
         }
 
-        if (same == 0 && !text.empty()) {
-            while (same < text.size() && same < total && text[same] == at_new(same)) {
-                ++same;
-            }
-            if (same < text.size()) {
-                places.clear();
-                same = 0;
-            }
-        }
-
+        const size_t same = text.size();
         text.resize(total);
         for (size_t i = same; i < total; ++i) {
             text[i] = at_new(i);

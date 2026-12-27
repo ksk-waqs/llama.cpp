@@ -37,7 +37,7 @@ if /i not "%~1"=="qwen4" if not exist "build-glimmer\bin\llama-server.exe" (
     call "tools\glimmer-5070ti\build.cmd"
     if errorlevel 1 goto fail
 )
-node.exe tools\glimmer-5070ti\pi.mjs || goto fail
+node.exe tools\glimmer-5070ti\pi.mjs "%~1" || goto fail
 if /i "%~1"=="tune" (
     node.exe tools\glimmer-5070ti\run.mjs tune
     if errorlevel 1 goto fail

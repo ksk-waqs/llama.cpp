@@ -1,15 +1,16 @@
 // Размеры и хеши из указателей Git LFS на выбранной ревизии Unsloth.
 import { createHash } from 'node:crypto';
 import { createReadStream } from 'node:fs';
-import { mkdir, open, readdir, rename, stat, unlink } from 'node:fs/promises';
+import { link, mkdir, open, readdir, rename, stat, statfs, unlink } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { execFileSync } from 'node:child_process';
+import { buildHybrid, customTargets } from './hybrid.mjs';
 
 const repo = 'unsloth/Muse-Glimmer-1.5-30B-GGUF';
 const revision = '2f2d818a542e31d00203291df69713c8fbbf11bf';
-const target = {
+export const target = {
   variable: 'GLIMMER_MODEL',
   filename: 'Muse-Glimmer-1.5-30B-NVFP4.gguf',
   bytes: 16_358_746_144,
@@ -50,6 +51,7 @@ export const leanDrafter = {
   revision: '6ee49c9536c362a170cc77468a7e63b2ee35757c',
   variable: 'GLIMMER_LEAN_DRAFT',
   filename: 'dflash/dflash-Muse-Glimmer-1.5-30B-CoffeyRoast-NVFP4-Lean.gguf',
+  remoteFilename: 'dflash-Muse-Glimmer-1.5-30B-CoffeyRoast-NVFP4-Lean.gguf',
   bytes: 1_626_199_360,
   sha256: '6e919e184030ee1ab021c9abbba3ab34d76a26f0ae8470048b9a5bdfca560cd5',
 };
@@ -93,6 +95,12 @@ async function info(path) {
   catch (e) { if (e.code !== 'ENOENT') throw e; }
 }
 
+export async function fileSha256(path, signal) {
+  const h = createHash('sha256');
+  for await (const chunk of createReadStream(path, { highWaterMark: 4 * 1024 * 1024, signal })) h.update(chunk);
+  return h.digest('hex');
+}
+
 async function verify(path, spec, { optional = false, signal } = {}) {
   const file = await info(path);
   if (!file?.isFile() || file.size !== spec.bytes) {
@@ -100,9 +108,7 @@ async function verify(path, spec, { optional = false, signal } = {}) {
     throw Error('Expected a file of ' + spec.bytes + ' bytes at ' + path);
   }
   console.log('Checking SHA-256:', path);
-  const h = createHash('sha256');
-  for await (const chunk of createReadStream(path, { highWaterMark: 4 * 1024 * 1024, signal })) h.update(chunk);
-  if (h.digest('hex') === spec.sha256) return path;
+  if (await fileSha256(path, signal) === spec.sha256) return path;
   if (!optional) throw Error('SHA-256 mismatch. Check or replace ' + path);
   console.warn('Skipping cached file with a different SHA-256:', path);
 }
@@ -117,15 +123,18 @@ async function* cached(spec, env) {
     join(env.XDG_CACHE_HOME || join(homedir(), '.cache'), 'huggingface', 'hub'),
   ];
   const roots = new Set(hubs.filter(Boolean).map(hub => resolve(hub, 'models--' + specRepo.replace('/', '--'))));
+  const names = new Set([spec.remoteFilename ?? spec.filename, spec.filename]);
   for (const root of roots) {
-    yield join(root, 'snapshots', specRevision, spec.filename);
+    for (const name of names) yield join(root, 'snapshots', specRevision, name);
     yield join(root, 'blobs', spec.sha256);
   }
   for (const root of roots) {
     const snapshots = join(root, 'snapshots');
     if (!(await info(snapshots))?.isDirectory()) continue;
     for (const entry of await readdir(snapshots, { withFileTypes: true })) {
-      if (entry.isDirectory() && entry.name !== specRevision) yield join(snapshots, entry.name, spec.filename);
+      if (entry.isDirectory() && entry.name !== specRevision) {
+        for (const name of names) yield join(snapshots, entry.name, name);
+      }
     }
   }
 }
@@ -191,7 +200,7 @@ export async function resolveWeight(spec, env = process.env, fetchFile = downloa
     console.log('Downloading', spec.filename, 'to', partial);
     const specRepo = spec.repo || repo;
     const specRevision = spec.revision || revision;
-    await resume('https://huggingface.co/' + specRepo + '/resolve/' + specRevision + '/' + spec.filename, partial, spec.bytes, fetchFile);
+    await resume('https://huggingface.co/' + specRepo + '/resolve/' + specRevision + '/' + (spec.remoteFilename ?? spec.filename), partial, spec.bytes, fetchFile);
     await verify(partial, spec, { signal });
     await rename(partial, path);
     return path;
@@ -217,58 +226,68 @@ export async function resolveOptionalCvec(env = process.env) {
   return undefined;
 }
 
-export async function ensureWeights(signal, mode = 'all') {
-  if (mode === 'qwen4') {
-    const qwen4 = await resolveWeight(qwen4Basalt, process.env, download, signal);
-    return { qwen4 };
+// Веса собственной сборки не публикуются. Локальное имя не участвует в запросах к HF.
+export async function resolveCustom(spec, env = process.env, signal) {
+  signal?.throwIfAborted();
+  const folder = env.GLIMMER_WEIGHTS || join(env.LOCALAPPDATA || join(homedir(), '.cache'), 'glimmer-5070ti', 'weights');
+  const path = env[spec.variable] ? resolve(env[spec.variable]) : resolve(folder, spec.filename);
+  if (env[spec.variable] || await info(path)) return verify(path, spec, { signal });
+  await mkdir(dirname(path), { recursive: true });
+  const partial = path + '.part';
+  let output;
+  try { output = await open(partial, 'wx'); }
+  catch (e) {
+    if (e.code === 'EEXIST') throw Error('Сборка уже идёт или была прервана. Проверьте ' + partial);
+    throw e;
   }
-  if (mode === 'gsq') {
-    const gsq = await resolveWeight(gsqTarget, process.env, download, signal);
-    const leanDraft = await resolveWeight(leanDrafter, process.env, download, signal);
-    const mmproj = await resolveWeight(visionProjector, process.env, download, signal);
-    const refusal = await resolveWeight(refusalVector, process.env, download, signal);
-    const cvec = await resolveOptionalCvec(process.env);
-    return { model: gsq, gsq, draft: leanDraft, leanDraft, mmproj, refusal, ...(cvec && { cvec }) };
+  try {
+    const gsq = await resolveWeight(gsqTarget, env, download, signal);
+    const donor = await resolveWeight(target, env, download, signal);
+    const space = await statfs(dirname(path));
+    if (space.bavail * space.bsize < spec.bytes) throw Error('Мало места для ' + spec.filename);
+    console.log('Собираю', spec.filename, 'из GSQ и NVFP4');
+    await buildHybrid(spec, gsq, donor, output, signal);
+    await output.close();
+    await verify(partial, spec, { signal });
+    signal?.throwIfAborted();
+    // Появление конечного файла атомарно. Уже существующую модель не заменяем.
+    await link(partial, path);
+    return path;
+  } finally {
+    await output.close();
+    await unlink(partial);
   }
-  if (mode === 'lungo') {
-    const lungo = await resolveWeight(lungoTarget, process.env, download, signal);
-    const leanDraft = await resolveWeight(leanDrafter, process.env, download, signal);
-    const mmproj = await resolveWeight(visionProjector, process.env, download, signal);
-    const refusal = await resolveWeight(refusalVector, process.env, download, signal);
-    const cvec = await resolveOptionalCvec(process.env);
-    return { model: lungo, lungo, draft: leanDraft, leanDraft, mmproj, refusal, ...(cvec && { cvec }) };
+}
+
+// Результаты проверок используются только в текущем запуске для идентификации KV-слота.
+export async function ensureWeights(signal, mode = 'all', verified = new Map()) {
+  async function weight(spec) {
+    const path = spec.count ? await resolveCustom(spec, process.env, signal)
+      : await resolveWeight(spec, process.env, download, signal);
+    verified.set(path, spec.sha256);
+    return path;
   }
-  if (mode === 'espresso') {
-    const espresso = await resolveWeight(espressoTarget, process.env, download, signal);
-    const leanDraft = await resolveWeight(leanDrafter, process.env, download, signal);
-    const mmproj = await resolveWeight(visionProjector, process.env, download, signal);
-    const refusal = await resolveWeight(refusalVector, process.env, download, signal);
-    const cvec = await resolveOptionalCvec(process.env);
-    return { model: espresso, espresso, draft: leanDraft, leanDraft, mmproj, refusal, ...(cvec && { cvec }) };
+  if (mode === 'qwen4') return { qwen4: await weight(qwen4Basalt) };
+  const targets = { gsq: gsqTarget, lungo: lungoTarget, espresso: espressoTarget, ...customTargets };
+  const weights = {};
+  if (Object.hasOwn(targets, mode)) {
+    weights.model = weights[mode] = await weight(targets[mode]);
+    weights.draft = weights.leanDraft = await weight(leanDrafter);
+    weights.mmproj = await weight(visionProjector);
+  } else {
+    if (mode !== 'full' && mode !== 'all') throw Error('Неизвестный набор весов ' + mode);
+    weights.model = await weight(target);
+    weights.draft = await weight(drafter);
+    if (mode === 'all') {
+      weights.gsq = await weight(gsqTarget);
+      weights.leanDraft = await weight(leanDrafter);
+      weights.mmproj = await weight(visionProjector);
+    }
   }
-  if (mode === 'full') {
-    const model = await resolveWeight(target, process.env, download, signal);
-    const draft = await resolveWeight(drafter, process.env, download, signal);
-    const refusal = await resolveWeight(refusalVector, process.env, download, signal);
-    const cvec = await resolveOptionalCvec(process.env);
-    return { model, draft, refusal, ...(cvec && { cvec }) };
-  }
-  const model = await resolveWeight(target, process.env, download, signal);
-  const gsq = await resolveWeight(gsqTarget, process.env, download, signal);
-  const draft = await resolveWeight(drafter, process.env, download, signal);
-  const leanDraft = await resolveWeight(leanDrafter, process.env, download, signal);
-  const mmproj = await resolveWeight(visionProjector, process.env, download, signal);
-  const refusal = await resolveWeight(refusalVector, process.env, download, signal);
+  weights.refusal = await weight(refusalVector);
   const cvec = await resolveOptionalCvec(process.env);
-  return {
-    model,
-    gsq,
-    draft,
-    leanDraft,
-    mmproj,
-    refusal,
-    ...(cvec && { cvec }),
-  };
+  if (cvec) weights.cvec = cvec;
+  return weights;
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

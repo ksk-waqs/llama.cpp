@@ -5,7 +5,7 @@ import { getApiProvider, lazyStream, Type } from '@earendil-works/pi-ai';
 import { discoverChecks, editor, isInside, script } from './checks.mjs';
 import { compactSkills, instruct, local, preferences, preserveQwenPrefix, project, rememberQwenSession } from './context.mjs';
 import { buildRepoMap, compactCommandOutput, jitHintForFile, lookupApi, projectBrief, quickLintFile } from './knowledge.mjs';
-import { begin, decide, record, repair, restore, reviewing, startCall, type } from './task.mjs';
+import { begin, decide, record, repair, repairPrompt, restore, reviewing, startCall, type } from './task.mjs';
 import { verified } from './stream.mjs';
 
 const KNOWLEDGE_TOOLS = ['repo_map', 'api_lookup'];
@@ -256,23 +256,9 @@ export default function glimmer(pi) {
             entries.push({ type: 'context_edit', targetId: entry.id, replacement: null });
         }
         if (again) {
-            const discovered = !task.target.commands?.length && /нет проверки актуальной версии/i.test(decision?.issue ?? '')
-                ? discoverChecks(directory)
-                : [];
-            const discoveredHint = discovered.length
-                ? ' Штатные проверки проекта: ' + discovered.join(', ') + '.'
-                : '';
-            const checkHint = /проверк|запуска на текущих файлах/i.test(decision?.issue ?? '')
-                ? ' Запусти проверку отдельной командой без пайпов (|) и перенаправления вывода (>), чтобы подтвердить код выхода.' + discoveredHint
-                : '';
-            const actionHint = task.target.readonly
-                ? 'Режим только для чтения — файлы проекта не изменяй. Проверь причину и дай точный отчёт.'
-                : 'Изучи причину, исправь и перепроверь.';
             entries.push({
                 type: 'custom_message', customType: repair, display: false, details: { notice: event.messageEntryId },
-                content: 'Продолжи исходную задачу с учётом замечания к проверке. ' + actionHint + checkHint +
-                    ' Не повторяй без изменений действие с тем же результатом. Если есть реальное препятствие, ' +
-                    'прямо назови его и укажи, что осталось. Соблюдай исходные ограничения.',
+                content: repairPrompt(task, directory, decision.issue),
             });
         }
         decision = undefined;

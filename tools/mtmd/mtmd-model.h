@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <array>
 #include <map>
+#include <memory>
 #include <vector>
 #include <unordered_set>
 #include <cstdint>
@@ -1283,6 +1284,8 @@ struct mtmd_model {
     bool flash_attn_auto = true; // false: MTMD_FLASH_ATTN_TYPE_AUTO resolves to disabled
 
     // weights
+    // Освобождаем отображение файла после буфера и всех связанных с ним тензоров.
+    std::shared_ptr<void> mapped_weights;
     ggml_context_ptr        ctx_data;
     ggml_backend_buffer_ptr buf;
     std::map<ggml_backend_dev_t, size_t> mem_weights;

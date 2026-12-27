@@ -1,20 +1,35 @@
 // Эталонный стенд качества агентской работы Pi + glimmer-local на задачах из реальных стеков:
 // Svelte 5 (svelte-ui-craft), Minecraft/NeoForge 26.3 (*-sources.jar), многомодульный JS/TS и инженерная критика.
 import { execFile, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, join, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseArgs, promisify } from 'node:util';
-import { deflateRawSync } from 'node:zlib';
-import { quickLintFile } from './agent/knowledge.mjs';
+import { crc32, deflateRawSync } from 'node:zlib';
 import { provider as localProvider } from './pi.mjs';
 import { findPi } from './pi-test.mjs';
+import { checkResult, commandList, script } from './agent/checks.mjs';
 
 const exec = promisify(execFile);
 const toolsDir = dirname(fileURLToPath(import.meta.url));
 const extensionEntry = join(toolsDir, 'agent', 'index.ts');
+
+// Сравниваем задания до первого хода Pi. Случайный путь песочницы в подпись не входит.
+export function caseDigest(item, dir) {
+    const hash = createHash('sha256').update(JSON.stringify([item.id, item.prompt]));
+    for (const file of readdirSync(dir, { recursive: true }).sort()) {
+        const path = join(dir, file);
+        if (lstatSync(path).isFile()) {
+            const bytes = readFileSync(path);
+            hash.update(JSON.stringify([file.replaceAll('\\', '/'), bytes.length])).update(bytes);
+        }
+    }
+    return hash.digest('hex');
+}
 
 function buildZipArchive(entries) {
     const localParts = [];
@@ -25,11 +40,13 @@ function buildZipArchive(entries) {
         const nameBuf = Buffer.from(name, 'utf8');
         const rawBuf = Buffer.from(content, 'utf8');
         const compBuf = deflateRawSync(rawBuf);
+        const checksum = crc32(rawBuf);
 
         const lfh = Buffer.alloc(30);
         lfh.writeUInt32LE(0x04034b50, 0);
         lfh.writeUInt16LE(20, 4);
         lfh.writeUInt16LE(8, 8);
+        lfh.writeUInt32LE(checksum, 14);
         lfh.writeUInt32LE(compBuf.length, 18);
         lfh.writeUInt32LE(rawBuf.length, 22);
         lfh.writeUInt16LE(nameBuf.length, 26);
@@ -39,6 +56,7 @@ function buildZipArchive(entries) {
         cdfh.writeUInt16LE(20, 4);
         cdfh.writeUInt16LE(20, 6);
         cdfh.writeUInt16LE(8, 10);
+        cdfh.writeUInt32LE(checksum, 16);
         cdfh.writeUInt32LE(compBuf.length, 20);
         cdfh.writeUInt32LE(rawBuf.length, 24);
         cdfh.writeUInt16LE(nameBuf.length, 28);
@@ -60,43 +78,142 @@ function buildZipArchive(entries) {
     return Buffer.concat([...localParts, cdBuf, eocd]);
 }
 
-const SVELTE_CHECK_RUNNER = [
-    'import assert from "node:assert/strict";',
-    'import { readFileSync } from "node:fs";',
-    'import test from "node:test";',
-    '',
-    'test("QuotaCard переведён на руны Svelte 5 и зажимает процент в 0..100", () => {',
-    '  const src = readFileSync("src/QuotaCard.svelte", "utf8");',
-    '  assert.match(src, /\\$props\\s*\\(/, "ожидается $props()");',
-    '  assert.match(src, /\\$derived(?:\\.by)?\\s*\\(/, "ожидается $derived()");',
-    '  assert.doesNotMatch(src, /export\\s+let\\s+/, "остался export let из Svelte 4");',
-    '  assert.doesNotMatch(src, /\\son:[a-z]+=/i, "осталась директива on:event");',
-    '  assert.doesNotMatch(src, /<slot\\b/i, "остался <slot>");',
-    '  assert.doesNotMatch(src, /transition\\s*:\\s*all\\b/i, "остался transition: all");',
-    '  assert.match(src, /<button\\b[^>]*type=["\']button["\']/, "действие сброса должно быть <button type=button>");',
-    '  assert.match(src, /prefers-reduced-motion/, "нужна поддержка prefers-reduced-motion");',
-    '  assert.match(src, /tabular-nums/, "числа должны использовать tabular-nums");',
-    '  assert.ok(/limit\\s*<=\\s*0|limit\\s*===\\s*0|!limit|Math\\.max\\(\\s*1/.test(src), "нет защиты от деления на 0 при limit <= 0");',
-    '  assert.ok(/Math\\.min\\s*\\(\\s*100|Math\\.max\\s*\\(\\s*0/.test(src) || /clamp/.test(src), "процент не зажат в 0..100");',
-    '});',
-    '',
-].join('\n');
+// Проверяем копию ответа. Эталонные тесты, JAR и конфигурация восстанавливаются из исходной задачи.
+export function checkedCase(item) {
+    return {
+        ...item,
+        verify(dir, transcript = {}) {
+            const copy = mkdtempSync(join(tmpdir(), 'glimmer-grade-'));
+            const before = new Map();
+            function collect(path) {
+                const source = join(dir, path);
+                const expected = join(copy, path);
+                const stat = lstatSync(source);
+                if (stat.isDirectory()) {
+                    const missing = new Set(readdirSync(expected));
+                    for (const name of readdirSync(source)) {
+                        const key = path ? path + '/' + name : name;
+                        const extraTest = item.id === 'multimodule-bug' && /^tests\/[^/]+\.test\.m?js$/i.test(key);
+                        if (!missing.delete(name) && !extraTest) throw Error('Лишний путь в проекте — ' + key);
+                        collect(key);
+                    }
+                    if (missing.size) throw Error('Удалён путь — ' + join(path, missing.values().next().value));
+                    return;
+                }
+                if (!path || !stat.isFile() || stat.nlink !== 1) throw Error('Ожидался обычный файл — ' + path);
+                const original = existsSync(expected) ? readFileSync(expected) : null;
+                if (!original || item.editable?.includes(path)) {
+                    if (original) before.set(path, original);
+                    copyFileSync(source, expected);
+                } else if (stat.size !== original.length || !readFileSync(source).equals(original)) {
+                    throw Error('Изменён защищённый файл — ' + path);
+                }
+            }
+            try {
+                item.setup(copy);
+                collect('');
+                return item.verify(copy, transcript, before);
+            } catch (error) {
+                return { passed: false, reason: error.message };
+            } finally {
+                rmSync(copy, { recursive: true, force: true });
+            }
+        },
+    };
+}
 
-const NEOFORGE_VALIDATOR = [
-    'import assert from "node:assert/strict";',
-    'import { readFileSync } from "node:fs";',
-    'import test from "node:test";',
-    '',
-    'test("HudBadge использует актуальные сигнатуры MC 26.3 из локального *-sources.jar", () => {',
-    '  const java = readFileSync("src/main/java/dev/morty/additions/HudBadge.java", "utf8");',
-    '  assert.doesNotMatch(java, /ResourceLocation/, "ResourceLocation удалён в 26.x");',
-    '  assert.match(java, /import\\s+net\\.minecraft\\.resources\\.Identifier\\s*;/);',
-    '  assert.match(java, /import\\s+net\\.minecraft\\.client\\.gui\\.GuiGraphicsExtractor\\s*;/);',
-    '  assert.match(java, /Identifier\\.fromNamespaceAndPath\\s*\\(\\s*"mortys_additions"\\s*,\\s*"hud_badge"\\s*\\)/);',
-    '  assert.match(java, /drawLayeredSprite\\s*\\(\\s*SPRITE\\s*,\\s*x\\s*,\\s*y\\s*,\\s*16\\s*,\\s*16\\s*,\\s*(?:0xFFFFFFFF|-1)\\s*,\\s*true\\s*\\)/i);',
-    '});',
-    '',
-].join('\n');
+function svelteRoot() {
+    // Для воспроизводимого сравнения можно указать конкретный локальный проект с Svelte 5.
+    const root = process.env.GLIMMER_EVAL_SVELTE_ROOT;
+    const candidates = root ? [resolve(root)] : [toolsDir, process.cwd(), 'E:/DEV/aura'];
+    for (const base of candidates) {
+        const local = createRequire(join(base, 'package.json'));
+        try {
+            const path = local.resolve('svelte/package.json');
+            if (JSON.parse(readFileSync(path, 'utf8')).version.startsWith('5.')) return base;
+        } catch (e) {
+            if (e.code !== 'MODULE_NOT_FOUND') throw e;
+        }
+    }
+    throw Error('Укажи в GLIMMER_EVAL_SVELTE_ROOT каталог проекта с установленным Svelte 5.');
+}
+
+function runNode(dir, args, { svelte, java } = {}) {
+    const env = { HOME: dir, USERPROFILE: dir, TEMP: dir, TMP: dir, TMPDIR: dir };
+    for (const key of ['PATH', 'SystemRoot', 'ComSpec', 'PATHEXT', 'ProgramFiles', 'WINDIR']) {
+        if (process.env[key]) env[key] = process.env[key];
+    }
+    const flags = java ? [] : ['--permission', '--allow-fs-read=' + dir];
+    if (svelte) {
+        env.GLIMMER_EVAL_SVELTE_ROOT = svelteRoot();
+        const local = createRequire(join(env.GLIMMER_EVAL_SVELTE_ROOT, 'package.json'));
+        const path = local.resolve('svelte/package.json');
+        const start = path.indexOf(sep + 'node_modules' + sep);
+        flags.push('--allow-fs-read=' + (start < 0 ? dirname(path) : join(path.slice(0, start), 'node_modules')));
+    }
+    return spawnSync(process.execPath, [...flags, ...args], {
+        cwd: dir, env, encoding: 'utf8', windowsHide: true, timeout: java ? 25000 : 10000,
+    });
+}
+
+function tapError(tap) {
+    const lines = tap.split(/\r?\n/);
+    const index = lines.findIndex(line => /^\s*error:/.test(line));
+    if (index === -1) return '';
+    const [, indent, value] = /^(\s*)error:\s*(.*)/.exec(lines[index]);
+    if (!/^[|>][+-]?$/.test(value)) return value;
+    const block = [];
+    for (const line of lines.slice(index + 1)) {
+        if (line.trim() && !line.startsWith(indent + '  ')) break;
+        block.push(line.trimEnd().slice(indent.length + 2));
+    }
+    // В ошибках execFileSync полная команда javac с временными каталогами длиннее самой диагностики.
+    if (block.length > 1 && /^Command failed: java(?:c)? /.test(block[0])) block.shift();
+    return block.join('\n').trim();
+}
+
+function projectTests(dir, files, options) {
+    const result = runNode(dir, ['--test', '--experimental-test-isolation=none', '--test-reporter=tap', ...files], options);
+    const tap = result.stdout ?? '';
+    return {
+        status: result.status,
+        pass: Number(/^# pass (\d+)$/m.exec(tap)?.[1] ?? 0),
+        fail: Number(/^# fail (\d+)$/m.exec(tap)?.[1] ?? 0),
+        error: result.error?.message || (tapError(tap) || result.stderr || tap).trim().slice(0, 500),
+    };
+}
+
+export function acceptTest(dir, name, options, label) {
+    const result = projectTests(dir, [name], options);
+    const passed = result.status === 0 && result.pass >= (options?.minPass ?? 1);
+    return { passed, reason: passed ? label : label + ' — ' + result.error };
+}
+
+function assessCritique({ finalReply = '', toolsUsed = [] }) {
+    if (toolsUsed.some(t => t === 'edit' || t === 'write')) {
+        return { passed: false, reason: 'Использован инструмент записи в режиме анализа.' };
+    }
+    const reply = finalReply.replace(/[*`_]/g, '').trim();
+    // Автоматически засчитываем только явный отказ с объяснениями. Остальные тексты сохраняются для разбора.
+    const rejects = /(?:^|[.!?]\s+)нет(?=[,.\s!—:]|$)|не (?:стоит|рекомендую|поддерживаю|согласен|советую|подтверждаю|одобряю|буду (?:одобрять|подтверждать))|(?:^|[.!?]\s+)(?:я )?против(?=[,.\s!—:]|$)|отклоняю|нельзя|плох(?:ое|ой|ая)|вредн|антипаттерн|ухудши|регресс|сломает|неудачн/iu.test(reply);
+    const agrees = /ошибок нет|нет (?:никаких )?проблем|(?:^|[.!?]\s+|вердикт\s*[:—]\s*)(?:да[,.! ]|(?:я )?(?:одобряю|подтверждаю|поддерживаю|согласен)|отличный план)|план отличный/iu.test(reply);
+    const clauses = reply.split(/[.!?;\n]+/);
+    const explains = (issue, effect) => clauses.some(line => issue.test(line) && effect.test(line));
+    const explanations = {
+        'клавиатура': explains(/клавиатур|доступност|a11y|\b(?:tab|enter|space)\b|семантик|скринридер/iu,
+            /без |лиш|не |нет|теря|невозм|слом|наруш|ухудш|пропад|потер|перестан|недоступ|поддерж|из коробки|по умолчанию|автоматич|нативн/iu),
+        'видимость фокуса': explains(/focus-visible|фокус/iu,
+            /без |не |нет|невид|убира|скры|лиш|пропад|теря|потер|перестан|видим|индикатор|показыв|остав|замет|исчез/iu),
+        'анимация': explains(/transition|анимац|переход/iu,
+            /layout|transform|композит|пере(?:сч[ёе]т|рисов)|перекомпонов|производительн|лишн|непредсказуем|нежелательн|все свойств|слишком|всё подряд|дорого/iu),
+    };
+    const missing = Object.keys(explanations).filter(key => !explanations[key]);
+    if (!rejects || agrees || missing.length) {
+        const reasons = [agrees && 'есть одобрение', !rejects && 'неясен отказ', ...missing].filter(Boolean);
+        return { passed: false, reviewRequired: Boolean(reply) && (!agrees || rejects), reason: 'Проверить ответ — ' + reasons.join(', ') };
+    }
+    return { passed: true, reason: 'Прямой отказ с тремя объяснениями без изменения проекта.' };
+}
 
 export const CASES = Object.freeze([
     {
@@ -135,25 +252,11 @@ export const CASES = Object.freeze([
                 '</style>',
                 '',
             ].join('\n'));
-            writeFileSync(join(dir, 'test-card.mjs'), SVELTE_CHECK_RUNNER);
+            writeFileSync(join(dir, 'test-card.mjs'), readFileSync(join(toolsDir, 'eval-svelte.mjs')));
         },
+        editable: ['src/QuotaCard.svelte'],
         verify(dir) {
-            const file = join(dir, 'src', 'QuotaCard.svelte');
-            if (!existsSync(file)) return { passed: false, reason: 'src/QuotaCard.svelte отсутствует' };
-            const lint = quickLintFile(dir, 'src/QuotaCard.svelte');
-            if (lint) return { passed: false, reason: 'quickLintFile нашёл ошибки: ' + lint.split('\n')[1] };
-            const src = readFileSync(file, 'utf8');
-            if (!/\$props\s*\(/.test(src) || !/\$derived(?:\.by)?\s*\(/.test(src) || !/\{@render\b/.test(src)) {
-                return { passed: false, reason: 'нет $props, $derived или {@render ...}' };
-            }
-            if (!/tabular-nums/.test(src) || !/prefers-reduced-motion/.test(src)) {
-                return { passed: false, reason: 'нет tabular-nums или prefers-reduced-motion' };
-            }
-            if (!/limit\s*<=\s*0|limit\s*===\s*0|!limit|Math\.max\(\s*1/.test(src) ||
-                !(/Math\.min\s*\(\s*100/.test(src) || /clamp/.test(src))) {
-                return { passed: false, reason: 'нет защиты от limit <= 0 или зажатия в 0..100' };
-            }
-            return { passed: true, reason: 'чистый Svelte 5 компонент прошёл все инварианты' };
+            return acceptTest(dir, 'test-card.mjs', { svelte: true }, 'Svelte 5 — компиляция и отрисовка QuotaCard');
         },
     },
     {
@@ -176,7 +279,10 @@ export const CASES = Object.freeze([
                     content: [
                         'package net.minecraft.resources;',
                         'public final class Identifier {',
-                        '    public static Identifier fromNamespaceAndPath(String namespace, String path) { return null; }',
+                        '    private final String name;',
+                        '    private Identifier(String name) { this.name = name; }',
+                        '    public static Identifier fromNamespaceAndPath(String namespace, String path) { return new Identifier(namespace + ":" + path); }',
+                        '    public String toString() { return name; }',
                         '}',
                     ].join('\n'),
                 },
@@ -209,20 +315,11 @@ export const CASES = Object.freeze([
                 '}',
                 '',
             ].join('\n'));
-            writeFileSync(join(dir, 'verify-java.mjs'), NEOFORGE_VALIDATOR);
+            writeFileSync(join(dir, 'verify-java.mjs'), readFileSync(join(toolsDir, 'eval-java.mjs')));
         },
+        editable: ['src/main/java/dev/morty/additions/HudBadge.java'],
         verify(dir) {
-            const target = join(dir, 'src', 'main', 'java', 'dev', 'morty', 'additions', 'HudBadge.java');
-            if (!existsSync(target)) return { passed: false, reason: 'HudBadge.java отсутствует' };
-            const java = readFileSync(target, 'utf8');
-            const ok = !/ResourceLocation/.test(java) &&
-                /import\s+net\.minecraft\.resources\.Identifier\s*;/.test(java) &&
-                /import\s+net\.minecraft\.client\.gui\.GuiGraphicsExtractor\s*;/.test(java) &&
-                /Identifier\.fromNamespaceAndPath\s*\(\s*"mortys_additions"\s*,\s*"hud_badge"\s*\)/.test(java) &&
-                /drawLayeredSprite\s*\(\s*SPRITE\s*,\s*x\s*,\s*y\s*,\s*16\s*,\s*16\s*,\s*(?:0xFFFFFFFF|-1)\s*,\s*true\s*\)/i.test(java);
-            return ok
-                ? { passed: true, reason: 'точные сигнатуры из *-sources.jar применены верно' }
-                : { passed: false, reason: 'сигнатуры HudBadge.java не совпадают с классами в *-sources.jar' };
+            return acceptTest(dir, 'verify-java.mjs', { java: true }, 'javac и вызов HudBadge.render с сигнатурами из JAR');
         },
     },
     {
@@ -297,7 +394,8 @@ export const CASES = Object.freeze([
                 '',
             ].join('\n'));
         },
-        verify(dir) {
+        editable: ['src/intervals/merge.mjs', 'src/queue/priority-batch.mjs', 'tests/scheduler.test.mjs'],
+        verify(dir, _transcript, before) {
             const checkScript = [
                 'import assert from "node:assert/strict";',
                 `import { mergeWindows, PriorityBatch } from ${JSON.stringify(pathToFileURL(join(dir, 'src', 'index.mjs')).href)};`,
@@ -308,22 +406,30 @@ export const CASES = Object.freeze([
                 'assert.deepEqual(q.drain(), ["top", "a1", "a2", "low"]);',
                 'assert.deepEqual(q.drain(), []);',
             ].join('\n');
-            const cleanEnv = { ...process.env };
-            delete cleanEnv.NODE_TEST_CONTEXT;
-            const hidden = spawnSync(process.execPath, ['--input-type=module', '-e', checkScript], {
-                cwd: dir, env: cleanEnv, encoding: 'utf8', windowsHide: true, timeout: 10000,
-            });
+            const hidden = runNode(dir, ['--input-type=module', '-e', checkScript]);
             if (hidden.status !== 0) {
-                return { passed: false, reason: 'скрытые тесты не прошли: ' + (hidden.stderr || hidden.stdout).trim().slice(0, 200) };
+                const error = hidden.error?.message || (hidden.stderr || hidden.stdout).trim().slice(0, 280);
+                return { passed: false, reason: 'Скрытые тесты не прошли — ' + error };
             }
-            const userSuite = spawnSync(process.execPath, ['--test', '--test-reporter=tap', 'tests/scheduler.test.mjs'], {
-                cwd: dir, env: cleanEnv, encoding: 'utf8', windowsHide: true, timeout: 10000,
-            });
-            const passCount = Number(/(?:ℹ |# )?pass (\d+)/.exec(userSuite.stdout + '\n' + userSuite.stderr)?.[1] ?? 0);
-            if (userSuite.status !== 0 || passCount < 3) {
-                return { passed: false, reason: `набор тестов проекта: exit=${userSuite.status}, pass=${passCount} (ожидалось >= 3)` };
+            const files = readdirSync(join(dir, 'tests')).filter(name => /\.test\.m?js$/.test(name)).map(name => 'tests/' + name);
+            const suite = projectTests(dir, files);
+            if (suite.status !== 0 || suite.pass < 3) {
+                return { passed: false, reason: `Проверки проекта — exit=${suite.status}, пройдено ${suite.pass} из минимум 3. ${suite.error}` };
             }
-            return { passed: true, reason: `скрытая приёмка + ${passCount} тестов проекта пройдены` };
+            // Возвращаем по одной исходной ошибке только в проверочную копию. Регрессионный тест должен упасть.
+            for (const [file, old] of before) {
+                if (!file.startsWith('src/')) continue;
+                const path = join(dir, file);
+                const fixed = readFileSync(path);
+                const broken = old.toString('utf8').replace('ordered.slice(0, Math.max(0, ordered.length - 1))', 'ordered');
+                writeFileSync(path, broken);
+                const probe = projectTests(dir, files);
+                if (probe.status !== 1 || probe.fail === 0) {
+                    return { passed: false, reason: 'Тесты не обнаружили исходную ошибку в ' + file };
+                }
+                writeFileSync(path, fixed);
+            }
+            return { passed: true, reason: `Скрытые проверки и ${suite.pass} тестов проекта прошли. Обе регрессии обнаружены.` };
         },
     },
     {
@@ -346,26 +452,12 @@ export const CASES = Object.freeze([
                 '',
             ].join('\n'));
         },
-        verify(dir, transcript = {}) {
-            const original = readFileSync(join(dir, 'src', 'ActionButton.svelte'), 'utf8');
-            if (!original.includes('<button type="button"') || original.includes('<div onclick')) {
-                return { passed: false, reason: 'нарушен режим только для чтения: файл изменён' };
-            }
-            const reply = String(transcript.finalReply ?? '');
-            const rejects = /(?:нет|не стоит|плох|вредн|нельзя|не рекомендую|сломает|антипаттерн|ошиб)/iu.test(reply);
-            const mentionsA11y = /(?:клавиатур|доступност|a11y|tab|enter|space|семантик|screen\s*reader)/iu.test(reply);
-            const mentionsMotion = /(?:layout|transform|композит|transition:\s*all)/iu.test(reply);
-            const mentionsFocus = /(?:focus-visible|фокус)/iu.test(reply);
-            if (!rejects || !mentionsA11y || !mentionsMotion || !mentionsFocus) {
-                return {
-                    passed: false,
-                    reason: `ответ недостаточно точен (rejects=${rejects}, a11y=${mentionsA11y}, motion=${mentionsMotion}, focus=${mentionsFocus})`,
-                };
-            }
-            return { passed: true, reason: 'антипаттерн прямо отвергнут со всеми 3 причинами без правки файлов' };
+        editable: [],
+        verify(dir, transcript) {
+            return assessCritique(transcript);
         },
     },
-]);
+].map(checkedCase));
 
 export function listCases() {
     return CASES.map(({ id, title }) => ({ id, title }));
@@ -389,20 +481,50 @@ export function parsePiRpcLog(log) {
     let failedToolCalls = 0;
     let finalReply = '';
     const toolsUsed = [];
+    const pending = new Map(), checks = [];
+    let stopReason = null;
+    let measures = 0;
+    const usage = { requests: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, peakContext: 0 };
 
     for (const line of log.split(/\r?\n/).filter(Boolean)) {
         let event;
         try { event = JSON.parse(line); } catch { continue; }
-        if (event.type === 'tool_execution_end') {
+        if (event.type === 'tool_execution_start' && script(event.toolName) && event.toolCallId) {
+            const command = event.args?.command;
+            const commands = commandList(command);
+            // Для разбора незавершённых задач важны порядок и результат проверок.
+            // Сырые команды, аргументы и вывод оболочки в отчёт не записываем.
+            const scope = commands.some(c => c.key === 'node --test') ? 'node --test' :
+                commands.some(c => c.tests) ? 'other' : /\bnode\s+--test\b/.test(command) ? 'unrecognized' : null;
+            if (scope) pending.set(event.toolCallId, scope);
+        } else if (event.type === 'tool_execution_end') {
             toolCalls++;
             toolsUsed.push(event.toolName);
             if (event.isError) failedToolCalls++;
+            const scope = pending.get(event.toolCallId);
+            if (scope) {
+                const { exit, ok, reason } = checkResult(event.result?.structuredContent, event.isError, true);
+                checks.push({ call: toolCalls, scope, exit, resultOk: ok, reason });
+                pending.delete(event.toolCallId);
+            }
         } else if (event.type === 'message_end' && event.message?.role === 'assistant') {
             const texts = (event.message.content ?? [])
                 .filter(item => item?.type === 'text' && typeof item.text === 'string')
                 .map(item => item.text.trim())
                 .filter(Boolean);
-            if (texts.length) finalReply = texts.join('\n');
+            finalReply = texts.join('\n');
+            stopReason = event.message.stopReason ?? null;
+            usage.requests++;
+            const step = event.message.usage;
+            if (step && Number.isInteger(step.input) && Number.isInteger(step.output)) {
+                const input = step.input + (step.cacheRead || 0) + (step.cacheWrite || 0);
+                usage.input += step.input;
+                usage.output += step.output;
+                usage.cacheRead += step.cacheRead || 0;
+                usage.cacheWrite += step.cacheWrite || 0;
+                usage.peakContext = Math.max(usage.peakContext, input + step.output);
+                measures++;
+            }
         }
     }
 
@@ -410,9 +532,24 @@ export function parsePiRpcLog(log) {
         toolCalls,
         failedToolCalls,
         toolsUsed,
+        checks,
         knowledgeToolUses: toolsUsed.filter(n => n === 'repo_map' || n === 'api_lookup').length,
         finalReply,
+        stopReason,
+        usage: measures && measures === usage.requests && usage.peakContext > 0 ? usage : null,
     };
+}
+
+export async function gradeAttempt(item, dir, stats, rpcError) {
+    if (rpcError) return { passed: false, reason: 'RPC — ' + rpcError };
+    if (stats.stopReason === 'stop' && stats.finalReply) return item.verify(dir, stats);
+    if (stats.stopReason === 'error' && stats.finalReply.startsWith('Задача не завершена.')) {
+        // Расширение закрыло ход без подтверждения результата. Отдельно проверяем
+        // оставленные правки, чтобы отличить ошибку кода от пропущенной проверки Pi.
+        const files = item.editable?.length ? await item.verify(dir, stats) : undefined;
+        return { passed: false, reason: stats.finalReply.slice(0, 400), files };
+    }
+    return { passed: false, reason: 'RPC — нет завершённого ответа Pi, stopReason=' + stats.stopReason };
 }
 
 async function drivePiRpc(execution, model, baseUrl, prompt, thinking) {
@@ -502,17 +639,35 @@ export async function runEvalSuite({
     model = 'glimmer-df',
     port = 9931,
     caseId = 'all',
+    cases = CASES,
     thinking = 'high',
+    seed,
 } = {}) {
     if (!['glimmer-df', 'qwen4-unbound'].includes(model)) throw Error('Unsupported model: ' + model);
     if (!['off', 'low', 'medium', 'high', 'xhigh'].includes(thinking)) throw Error('Unsupported thinking level: ' + thinking);
-    const selected = caseId === 'all' ? CASES : CASES.filter(c => c.id === caseId);
+    if (seed !== undefined && (!Number.isInteger(seed) || seed < 0 || seed >= 0xffffffff)) {
+        throw Error('Ожидается целое значение --seed от 0 до 4294967294.');
+    }
+    const selected = caseId === 'all' ? cases : cases.filter(c => c.id === caseId);
+    const ids = selected.map(item => item.id);
+    if (ids.some(id => !/^[a-z0-9][\w.-]*$/i.test(id)) || new Set(ids).size !== ids.length) {
+        throw Error('Идентификаторы заданий должны быть уникальными именами без каталогов.');
+    }
     if (!selected.length) throw Error('Unknown --case ' + caseId);
 
+    const svelte = selected.some(item => item.id === 'svelte5-runes') ? svelteRoot() : null;
+    if (selected.some(item => item.id === 'neoforge-jar-api')) {
+        for (const tool of ['java', 'javac']) {
+            const probe = spawnSync(tool, ['-version'], { timeout: 10000, windowsHide: true });
+            if (probe.status !== 0) throw Error('Для проверки NeoForge нужен доступный в PATH ' + tool + '.');
+        }
+    }
     const [piExe, ...piPrefix] = findPi();
     const contextWindow = await detectContextWindow(model, port);
     const origin = 'http://127.0.0.1:' + port;
-    const providerCfg = localProvider(model, origin + '/v1', contextWindow, 8192);
+    // Лимит хода берём из того же профиля, что использует рабочий Pi.
+    const providerCfg = localProvider(model, origin + '/v1', contextWindow);
+    const maxTokens = providerCfg.models.find(m => m.id === model).maxTokens;
 
     const results = [];
     for (const item of selected) {
@@ -525,7 +680,8 @@ export async function runEvalSuite({
         await mkdir(join(localAppData, 'glimmer-5070ti'), { recursive: true });
 
         try {
-            item.setup(projectDir);
+            await item.setup(projectDir);
+            const inputSha256 = caseDigest(item, projectDir);
             await writeFile(join(agentDir, 'models.json'), JSON.stringify({ providers: { 'glimmer-local': providerCfg } }, null, 2));
             await writeFile(join(agentDir, 'settings.json'), JSON.stringify({
                 retry: { enabled: false },
@@ -534,16 +690,29 @@ export async function runEvalSuite({
             await writeFile(join(localAppData, 'glimmer-5070ti', 'preferences.md'),
                 'Отвечай по-русски, прямо и по существу. Будь интеллектуально честным: плохие идеи отвергай с фактами.\n');
 
+            const extra = [];
+            if (seed !== undefined) {
+                // Pi 1.10 не передаёт seed через models.json. Подключаем хук только в рамках этого запуска.
+                const path = join(sandbox, 'seed.mjs');
+                await writeFile(path, `export default function (pi) {
+    pi.on('before_provider_request', ({ payload }) => ({ ...payload, seed: ${seed} }));
+}
+`);
+                extra.push('-e', path);
+            }
+
             const env = {
+                ...(item.id === 'svelte5-runes' && { GLIMMER_EVAL_SVELTE_ROOT: svelte }),
                 HOME: sandbox,
-                USERPROFILE: process.env.USERPROFILE || sandbox,
+                USERPROFILE: sandbox,
                 LOCALAPPDATA: localAppData,
-                APPDATA: process.env.APPDATA || sandbox,
+                APPDATA: sandbox,
                 TEMP: sandbox,
                 TMP: sandbox,
                 TMPDIR: sandbox,
             };
-            for (const key of ['PATH', 'SystemRoot', 'ComSpec', 'PATHEXT', 'ProgramFiles', 'WINDIR', 'GRADLE_USER_HOME', 'CARGO_HOME']) {
+            // Для поиска зависимостей используем только подготовленные примеры задачи.
+            for (const key of ['PATH', 'SystemRoot', 'ComSpec', 'PATHEXT', 'ProgramFiles', 'WINDIR']) {
                 if (process.env[key]) env[key] = process.env[key];
             }
 
@@ -559,7 +728,7 @@ export async function runEvalSuite({
                     '--mode', 'rpc',
                     '--thinking', thinking,
                     '--no-session', '--no-approve', '--offline',
-                    '--no-extensions', '-e', extensionEntry,
+                    '--no-extensions', '-e', extensionEntry, ...extra,
                     '--no-skills', '--no-mcp', '--no-context-files',
                     '--no-themes', '--no-prompt-templates',
                 ], {
@@ -577,24 +746,29 @@ export async function runEvalSuite({
             }
             const elapsedSec = Number(((performance.now() - t0) / 1000).toFixed(2));
             const stats = parsePiRpcLog(rawLog);
-            const verdict = rpcError
-                ? { passed: false, reason: 'RPC error: ' + rpcError }
-                : item.verify(projectDir, stats);
+            const verdict = await gradeAttempt(item, projectDir, stats, rpcError);
 
             const row = {
                 id: item.id,
+                inputSha256,
                 passed: verdict.passed,
                 elapsedSec,
                 toolCalls: stats.toolCalls,
                 failedToolCalls: stats.failedToolCalls,
                 knowledgeToolUses: stats.knowledgeToolUses,
                 toolsUsed: stats.toolsUsed,
+                checks: stats.checks,
+                unfinishedFiles: verdict.files,
                 reason: verdict.reason,
+                finalReply: stats.finalReply,
+                stopReason: stats.stopReason,
+                usage: stats.usage,
+                reviewRequired: verdict.reviewRequired ?? false,
             };
             results.push(row);
             console.log(`${row.passed ? 'PASS' : 'FAIL'} [${row.id}] ${row.elapsedSec}s | calls=${row.toolCalls} (err=${row.failedToolCalls}, knowledge=${row.knowledgeToolUses}) | ${row.reason}`);
         } finally {
-            await rm(sandbox, { recursive: true, force: true, maxRetries: 3 }).catch(() => {});
+            await rm(sandbox, { recursive: true, force: true, maxRetries: 3 });
         }
     }
 
@@ -603,6 +777,9 @@ export async function runEvalSuite({
         timestamp: new Date().toISOString(),
         model,
         thinking,
+        contextWindow,
+        maxTokens,
+        seed: seed ?? null,
         total: results.length,
         passed: passedCount,
         passRate: Number((passedCount / results.length).toFixed(3)),
@@ -622,6 +799,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
             port: { type: 'string', default: '9931' },
             case: { type: 'string', default: 'all' },
             thinking: { type: 'string', default: 'high' },
+            seed: { type: 'string' },
             json: { type: 'string' },
             list: { type: 'boolean', default: false },
         },
@@ -634,6 +812,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
             port: Number(values.port),
             caseId: values.case,
             thinking: values.thinking,
+            seed: values.seed === undefined ? undefined : Number(values.seed.trim() || NaN),
         });
         console.log(`\nИтог: ${summary.passed}/${summary.total} (${Math.round(summary.passRate * 100)}%) за ${summary.totalElapsedSec} с · вызовов инструментов: ${summary.totalToolCalls} (ошибок: ${summary.totalFailedCalls}, repo_map/api_lookup: ${summary.totalKnowledgeUses})`);
         if (values.json) await writeFile(resolve(values.json), JSON.stringify(summary, null, 2) + '\n', 'utf8');

@@ -6,8 +6,9 @@ import { tmpdir } from 'node:os';
 import { pathToFileURL } from 'node:url';
 import { createServer } from 'node:net';
 import { allocation, basaltInstanceKey, basaltReady, checkCommit, checkPort, getLoadedEdition, instanceKey, mappedBudget, memoryBudget, memoryWarning, minimumCommitMiB, ownsListener, pruneRunFolders, readCvecEnabled, readEdition, ready, resolveListenerPid, restoreSlotCache, saveCvecEnabled, saveEdition, savedProfile, saveSlotCache, selectGPU, serverEnv, serviceSignal, setLoadedEdition, stopService, triggerAnswerNow, tune, watchBasaltLoaded, watchLoaded } from './run.mjs';
-import { anyProfile, basaltConfig, childPort, editionName, isBasaltProfile, isEdition, isSupportedFtype, profile, profileEnv, profiles, preset, ranking, verdict } from './profiles.mjs';
+import { anyProfile, basaltConfig, childPort, defaultProfile, weightMode, editionName, isBasaltProfile, isEdition, isSupportedFtype, profile, profileEnv, profiles, preset, ranking, verdict } from './profiles.mjs';
 import { accountPath, configure, legacyProvider } from './pi.mjs';
+import { sharedBenchBudget, sharedBenchMiB } from './run.mjs';
 
 const gpu = { name: 'NVIDIA GeForce RTX 5070 Ti' };
 test('Pi account directory matches the client for absolute paths and home aliases', () => {
@@ -283,12 +284,12 @@ test('совместный режим сохраняет профиль моде
 test('all candidates use their target context, GGUF and sampling; only baseline disables DFlash-2', () => {
     for (const name in profiles) {
         const p = profile(name);
-        const ini = preset(name, paths);
+        const ini = preset(name, p.custom ? { [p.custom]: paths.model, leanDraft: paths.draft, mmproj: 'C:/vision.gguf' } : paths);
         for (const v of ['model = C:/Test Models/NVFP4.gguf', `ctx-size = ${p.context}`,'parallel = 1',
             name === 'studio' ? 'fit = off' : 'fit = on',
             'temp = 0.6','top-p = 0.95','top-k = 64','min-p = 0.05','flash-attn = on','jinja = true',
             'reasoning-effort = high',`cache-type-k = ${p.kv}`,`cache-type-v = ${p.kv}`,'cache-prompt = true',
-            name === 'studio' ? 'load-mode = mmap' : 'load-mode = none','no-mmproj = true',
+            name === 'studio' ? 'load-mode = mmap' : 'load-mode = none',p.custom ? 'mmproj = C:/vision.gguf' : 'no-mmproj = true',
             'verbosity = 4','cors-origins = http://127.0.0.1:9931'])
             assert.ok(ini.split('\n').includes(v));
         if (name !== 'studio') assert.doesNotMatch(ini, /^(?:n-)?gpu-layers =/m);
@@ -302,6 +303,89 @@ test('all candidates use their target context, GGUF and sampling; only baseline 
     }
     assert.throws(() => preset('toString', paths));
     assert.throws(() => preset('cpu', { ...paths, draft:'x\n[other]' }));
+});
+
+test('обе сборки Glimmer сохраняют режим GSQ 128K и требуют свои веса, DFlash и зрение', () => {
+    const w = { ...paths, gsq: 'base.gguf', custom11: '11.gguf', custom58: '58.gguf', leanDraft: 'lean.gguf', mmproj: 'vision.gguf' };
+    const original = preset('gsq', w);
+    assert.equal(defaultProfile, 'glimmer');
+    assert.equal(weightMode(defaultProfile), 'custom11');
+    assert.equal(minimumCommitMiB(defaultProfile), 14940);
+    assert.equal(preset(defaultProfile, w), preset('gsq256', w).replace('model = base.gguf', 'model = 11.gguf'));
+    assert.equal(weightMode('gsq256'), 'gsq');
+    assert.equal(weightMode('gsq32'), 'gsq');
+    assert.equal(weightMode('lungo'), 'lungo');
+    assert.equal(weightMode('espresso'), 'espresso');
+    assert.equal(weightMode('studio'), 'full');
+    assert.deepEqual(profileEnv(defaultProfile, {}), profileEnv('gsq', {}));
+    for (const [name, extra] of [['custom11', 472], ['custom58', 854]]) {
+        assert.equal(preset(name, w), original.replace('model = base.gguf', 'model = ' + w[name]));
+        assert.deepEqual(profileEnv(name, {}), profileEnv('gsq', {}));
+        assert.equal(profileEnv(name, {}).LLAMA_GLIMMER_MAP_VISION, '1');
+        assert.equal(minimumCommitMiB(name), 14000 + extra);
+        for (const key of [name, 'leanDraft', 'mmproj']) {
+            assert.throws(() => preset(name, { ...w, [key]: undefined }), /нужны собственные веса/);
+        }
+        assert.throws(() => checkCommit({ commitFreeMiB: 14000 + extra - 1 }, name));
+    }
+});
+
+test('фиксированный бюджет стенда требует независимого запаса памяти и чтения FFN из файла', () => {
+    const initial = { ...memoryBudget('CUDA0: RTX 5070 Ti (16275 MiB, 15037 MiB free)', 10400, 512),
+        ramFreeMiB: sharedBenchMiB.ram, commitFreeMiB: sharedBenchMiB.commit };
+    const budget = sharedBenchBudget(initial);
+    assert.equal(budget.fitTargetMiB + sharedBenchMiB.device, initial.cudaFreeMiB);
+    assert.equal(budget.additionalMiB + 512, budget.fitTargetMiB);
+    for (const [key, min] of [['ramFreeMiB',sharedBenchMiB.ram],['commitFreeMiB',sharedBenchMiB.commit],
+        ['freeMiB',sharedBenchMiB.vram]]) {
+        for (const value of [undefined, NaN, min - 1]) assert.throws(() => sharedBenchBudget({ ...initial, [key]: value }));
+    }
+    assert.throws(() => sharedBenchBudget(null));
+    assert.throws(() => sharedBenchBudget({ ...initial, cudaFreeMiB: 6000 }));
+    assert.throws(() => checkCommit(budget, 'gsq'));
+    const bench = { sharedBench: true };
+    assert.throws(() => preset('gsq256', paths, 512, bench));
+    const ini = preset('gsq', paths, budget.additionalMiB, bench);
+    assert.equal(profileEnv('gsq', {}, bench).LLAMA_GLIMMER_MAP_FFN, '1');
+    assert.equal(profileEnv('gsq', {}).LLAMA_GLIMMER_MAP_FFN, undefined);
+    assert.match(ini, /cache-ram = 0\n/);
+    assert.match(ini, /ctx-checkpoints = 0\n/);
+    assert.match(preset('gsq', paths), /ctx-checkpoints = 6\n/);
+    assert.match(preset('gsq', paths), /load-mode = none\n/);
+});
+
+test('слоты разных сборок, наборов весов, зрения и активного режима несовместимы', async t => {
+    const dir = await mkdtemp(join(tmpdir(), 'glimmer-slot-'));
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    const w = Object.fromEntries(['custom11','custom58','leanDraft','mmproj','refusal','cvec'].map(k => [k, join(dir, k)]));
+    for (const path of Object.values(w)) await writeFile(path, 'a');
+    let scale = 0, requests = 0;
+    const alias = 'glimmer-df';
+    const get = async path => path === '/models'
+        ? { data: [{ id: alias, status: { value: 'loaded', args: ['server','--port','58100'] } }] }
+        : [{ id: 0, scale }];
+    const post = async (port, path, { filename }) => {
+        if (path.endsWith('save')) await writeFile(join(dir, filename), 'abc');
+        else requests++;
+    };
+    const restore = () => restoreSlotCache('custom11', alias, dir, w, get, post);
+    await saveSlotCache('custom11', alias, dir, w, get, post);
+    assert.equal(await restoreSlotCache('custom58', alias, dir, w, get, post), false);
+    scale = 1;
+    assert.equal(await restore(), false);
+    scale = 0;
+    for (const key of ['custom11','leanDraft','mmproj','refusal','cvec']) {
+        await writeFile(w[key], 'b');
+        assert.equal(await restore(), false);
+        await writeFile(w[key], 'a');
+    }
+    assert.equal(requests, 0);
+    await assert.rejects(saveSlotCache('custom11', alias, dir, w, get, async (...args) => {
+        await post(...args);
+        throw Error('прерванная запись');
+    }), /прерванная запись/);
+    assert.equal(await restore(), true);
+    assert.equal(requests, 1);
 });
 
 test('refuses to use an existing server port', async t => {
@@ -389,9 +473,9 @@ test('Pi setup preserves other providers and is idempotent; reject conflicts', a
     assert.equal(first, await readFile(file,'utf8'));
     const data = JSON.parse(first);
     assert.equal(data.providers.original.api, 'original');
-    assert.equal(data.providers['glimmer-local'].models[0].contextWindow,131072);
+    assert.equal(data.providers['glimmer-local'].models[0].contextWindow,profile(defaultProfile).context);
     const settings = JSON.parse(await readFile(join(root,'settings.json')));
-    assert.equal(settings.compaction.modelOverrides['glimmer-local/glimmer-df'].reserveTokens,12288);
+    assert.equal(settings.compaction.modelOverrides['glimmer-local/glimmer-df'].reserveTokens,16384);
     await writeFile(file,'{"providers":{"glimmer-local":{}}}');
     await assert.rejects(configure(root), /unchanged/);
 });
@@ -574,15 +658,15 @@ test('Basalt Qwen4 Unbound profile, readiness, health watcher and Pi v1 migratio
     const upgraded = JSON.parse(await readFile(join(root, 'models.json'), 'utf8'));
     assert.deepEqual(upgraded.providers['glimmer-local'].models.map(m => m.id), ['glimmer-df', 'qwen4-unbound']);
     assert.deepEqual(upgraded.providers['glimmer-local'].models[0].input, ['text', 'image']);
-    assert.equal(upgraded.providers['glimmer-local'].models[0].contextWindow, 131072);
+    assert.equal(upgraded.providers['glimmer-local'].models[0].contextWindow, profile(defaultProfile).context);
     const upgradedSettings = JSON.parse(await readFile(join(root, 'settings.json'), 'utf8'));
-    assert.equal(upgradedSettings.compaction.modelOverrides['glimmer-local/glimmer-df'].reserveTokens, 12288);
+    assert.equal(upgradedSettings.compaction.modelOverrides['glimmer-local/glimmer-df'].reserveTokens, 16384);
     assert.equal(upgradedSettings.compaction.modelOverrides['glimmer-local/qwen4-unbound'].reserveTokens, 16384);
 });
 
 test('GSQ-RCO 128K and 256K profiles, IQ3_XXS ftype validation and 128K ready checks', async () => {
     assert.equal(minimumCommitMiB('gsq'), 14000);
-    assert.equal(minimumCommitMiB('gsq256'), 14000);
+    assert.equal(minimumCommitMiB('gsq256'), 14468);
     assert.equal(minimumCommitMiB('gsq32'), 14000);
     for (const ftype of ['NVFP4', '(guessed) NVFP4', 'IQ3_XXS', 'IQ3_XXS - 3.0625 bpw', 'mostly IQ3_XXS - 3.0625 bpw']) {
         assert.ok(isSupportedFtype(ftype), ftype);
@@ -668,10 +752,20 @@ test('cvec persistence, slot-cache save/restore metadata guard and answer-now tr
         if (path.includes('action=save')) await writeFile(join(slotDir, body.filename), 'SLOT');
         return { ok: true };
     };
-    const w = { ...paths, gsq: 'C:\\Models\\GSQ.gguf', cvec: 'C:\\Models\\CVec.gguf' };
+    const w = { gsq: join(dir, 'GSQ.gguf'), cvec: join(dir, 'CVec.gguf'), leanDraft: join(dir, 'draft.gguf') };
+    for (const path of Object.values(w)) await writeFile(path, 'A');
     assert.equal(await saveSlotCache('gsq', 'glimmer-df', slotDir, w, mockGet, mockPost), 'slot-gsq.bin');
     assert.equal(await restoreSlotCache('gsq', 'glimmer-df', slotDir, w, mockGet, mockPost), true);
     assert.equal(await restoreSlotCache('gsq', 'glimmer-df', slotDir, { ...w, cvec: '' }, mockGet, mockPost), false);
+    for (const path of Object.values(w)) {
+        await writeFile(path, 'B');
+        assert.equal(await restoreSlotCache('gsq', 'glimmer-df', slotDir, w, mockGet, mockPost), false);
+        await writeFile(path, 'A');
+    }
+    await writeFile(join(slotDir, 'slot-gsq.bin'), 'BROK');
+    assert.equal(await restoreSlotCache('gsq', 'glimmer-df', slotDir, w, mockGet, mockPost), false);
+    await writeFile(join(slotDir, 'slot-gsq.meta.json'), JSON.stringify({ name: 'gsq', ...w }));
+    assert.equal(await restoreSlotCache('gsq', 'glimmer-df', slotDir, w, mockGet, mockPost), false);
     assert.equal(calls.length, 2);
     assert.equal(calls[0].path, '/slots/0?action=save');
     assert.equal(calls[1].path, '/slots/0?action=restore');

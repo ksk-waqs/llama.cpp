@@ -10,10 +10,11 @@ import { dirname, join, resolve } from 'node:path';
 import { isDeepStrictEqual, parseArgs } from 'node:util';
 import { pathToFileURL } from 'node:url';
 import { setTimeout as wait } from 'node:timers/promises';
-import { ensureWeights } from './weights.mjs';
+import { ensureWeights, fileSha256, gsqTarget } from './weights.mjs';
+import { customTargets } from './hybrid.mjs';
 import { benchmark } from './bench.mjs';
 import { run as testPi } from './pi-test.mjs';
-import { anyProfile, basaltConfig, childPort, editionName, editions, isBasaltProfile, isEdition, isSupportedFtype, preset, profile, profileEnv, ranking, verdict } from './profiles.mjs';
+import { anyProfile, basaltConfig, childPort, defaultProfile, editionName, editions, isBasaltProfile, isEdition, isSupportedFtype, preset, profile, profileEnv, profileFiles, ranking, verdict, weightMode } from './profiles.mjs';
 
 const dir = import.meta.dirname;
 const build = resolve(dir, '../../build-glimmer');
@@ -60,6 +61,20 @@ export const mappedMinimumMiB = 6000;
 export const studioMinimumMiB = Object.freeze({ commit: 11264, ram: 8192, vram: 8192 });
 export const qwen4MinimumMiB = Object.freeze({ commit: 11264, ram: 8192, vram: 7168 });
 
+// Только стенд с чтением FFN из файла и без кэша прошлых диалогов.
+// Для всех вариантов один бюджет карты. У обычного запуска сохраняются свои пороги.
+export const sharedBenchMiB = Object.freeze({ commit: 12800, ram: 11000, vram: 8192, device: 6144 });
+export function sharedBenchBudget(budget) {
+    const { commit, ram, vram, device } = sharedBenchMiB;
+    if (![budget?.commitFreeMiB, budget?.ramFreeMiB, budget?.freeMiB, budget?.cudaFreeMiB].every(Number.isFinite) ||
+        budget.commitFreeMiB < commit || budget.ramFreeMiB < ram || budget.freeMiB < vram ||
+        budget.cudaFreeMiB - budget.fitTargetMiB < device) {
+        throw Error('Недостаточный запас памяти для сравнения с чтением FFN из файла');
+    }
+    const fitTargetMiB = budget.cudaFreeMiB - device;
+    return { ...budget, fitTargetMiB, additionalMiB: budget.additionalMiB + fitTargetMiB - budget.fitTargetMiB };
+}
+
 export function mappedBudget(budget) {
     if (!Number.isFinite(budget?.commitFreeMiB) || !Number.isFinite(budget.ramFreeMiB)) {
         throw Error('The mapped profile needs Windows memory counters.');
@@ -92,6 +107,14 @@ export function windowsMemory() {
 
 // Ориентир для предупреждения по замерам WDDM. Окончательную раскладку
 // строит --fit по графу. Перенос весов в ОЗУ не освобождает лимит commit.
+export function gsqMemory(name) {
+    const { custom, context } = profile(name);
+    // Удвоение окна добавляет 468 МиБ глобального q4_0. Локальный KV остаётся прежним.
+    const extraMiB = (context === 262144 ? 468 : 0) +
+        (custom ? Math.ceil((customTargets[custom].bytes - gsqTarget.bytes) / 1048576) : 0);
+    return { commit: 14800 + extraMiB, workingSet: 15400 + extraMiB, minimum: 14000 + extraMiB };
+}
+
 export function memoryWarning(budget, name) {
     if (!Number.isFinite(budget?.commitFreeMiB) || !Number.isFinite(budget.ramFreeMiB)) return;
     if (isBasaltProfile(name)) {
@@ -112,8 +135,8 @@ export function memoryWarning(budget, name) {
         return;
     }
     const deviceMiB = Math.max(0, budget.cudaFreeMiB - budget.fitTargetMiB);
-    const commitMiB = p.gsq ? 14800 : p.hybrid ? 17200 : p.mapped ? deviceMiB + mappedReserveMiB : !p.draft ? 19500 : p.ffn ? 20000 : 23500;
-    const ramMiB = Math.max(p.hybrid ? 3072 : 0, (p.gsq ? 15400 : p.hybrid ? 17800 : p.mapped ? 21000 : commitMiB) - deviceMiB);
+    const commitMiB = p.gsq ? gsqMemory(name).commit : p.hybrid ? 17200 : p.mapped ? deviceMiB + mappedReserveMiB : !p.draft ? 19500 : p.ffn ? 20000 : 23500;
+    const ramMiB = Math.max(p.hybrid ? 3072 : 0, (p.gsq ? gsqMemory(name).workingSet : p.hybrid ? 17800 : p.mapped ? 21000 : commitMiB) - deviceMiB);
     if (budget.commitFreeMiB < commitMiB || budget.ramFreeMiB < ramMiB) {
         return 'Low Windows memory for ' + name + '. Free / estimated MiB: RAM ' +
             budget.ramFreeMiB + ' / ' + ramMiB + ', commit ' + budget.commitFreeMiB + ' / ' + commitMiB +
@@ -128,7 +151,7 @@ export function minimumCommitMiB(name) {
     if (isBasaltProfile(name)) return qwen4MinimumMiB.commit;
     const p = profile(name);
     if (p.studio) return studioMinimumMiB.commit;
-    if (p.gsq) return 10200 + (p.draft ? 1600 + 2200 : 1500);
+    if (p.gsq) return gsqMemory(name).minimum;
     if (p.hybrid) return 11860 + (p.draft ? 1705 + 2435 : 1640);
     const weightsMiB = (p.lazy ? 14226 : 15589) + (p.draft ? 1785 : 0);
     return p.mapped ? mappedMinimumMiB + mappedReserveMiB : weightsMiB + (p.draft ? 3072 : 2048);
@@ -160,6 +183,7 @@ export function allocation(log) {
         prefetchActive: log.includes('NVFP4 weight prefetch active on CUDA0'),
         studio: /Glimmer studio: 431 mapped weights, direct reads (enabled|disabled), one memory controller/.exec(log)?.[1] ?? null,
         mappedFFN: new Set([...log.matchAll(/tensor (blk\.\d+\.ffn_(?:gate|up|down)\.weight) .+lazy read enabled/g)].map(m => m[1])).size,
+        mappedVisionMiB: Number(/Glimmer vision: mapped ([\d.]+) MiB read-only on CPU/.exec(log)?.[1] ?? 0),
         lazyEmbedding: log.includes('tensor token_embd.weight') && /token_embd\.weight .+lazy read enabled/.test(log),
         modelBuffersMiB: [...log.matchAll(/(CUDA\d+|CUDA_Host|CPU(?:_Mapped)?) model buffer size =\s*([\d.]+) MiB/g)]
             .reduce((buffers, [,type, size]) => {
@@ -601,21 +625,25 @@ export async function runServer(name, context, job) {
     const file = join(context.folder, name + '-' + timestamp());
     const hostMemory = context.devices && windowsMemory();
     const available = context.devices ? { ...memoryBudget(context.devices, device().gpu.initialFreeMiB, margin), ...hostMemory } : null;
-    const budget = mapped ? mappedBudget(available) : available;
+    const sharedBench = context.sharedBench === true;
+    if (sharedBench && (!job || !profile(name).gsq || expectedContext !== 131072)) throw Error('Только для стенда GSQ 128K');
+    const budget = sharedBench ? sharedBenchBudget(available) : mapped ? mappedBudget(available) : available;
     if (budget) console.log('Memory before loading:', budget);
-    const warning = memoryWarning(budget, name);
+    const warning = sharedBench ? null : memoryWarning(budget, name);
     if (studio && (!Number.isFinite(budget?.commitFreeMiB) || !Number.isFinite(budget.ramFreeMiB) ||
             !Number.isFinite(budget.freeMiB) || warning)) throw Error(warning || 'Studio needs Windows memory counters.');
     if (warning) console.warn(warning);
-    checkCommit(budget, name);
-    let slotCache = null;
+    if (!sharedBench) checkCommit(budget, name);
+    let slotCache = null, identity;
     let weightsForPreset = context.weights;
     if (!studio) {
-        slotCache = join(work, 'slot-cache');
+        slotCache = context.slotCache ?? join(work, 'slot-cache');
         await mkdir(slotCache, { recursive: true });
-        weightsForPreset = { slotCache, ...context.weights };
+        weightsForPreset = { ...context.weights, slotCache };
+        // Если файл заменят во время работы, слот всё равно относится к весам на момент загрузки.
+        if (!job) identity = await slotIdentity(name, weightsForPreset, context.verified, context.signal);
     }
-    await writeFile(file + '.ini', preset(name, weightsForPreset, budget?.additionalMiB));
+    await writeFile(file + '.ini', preset(name, weightsForPreset, budget?.additionalMiB, { sharedBench }));
     const log = createWriteStream(file + '.log', { flags: 'wx' });
     await once(log, 'open');
     console.log('\n' + name + ' | ' + alias + ' | log ' + file + '.log');
@@ -627,7 +655,7 @@ export async function runServer(name, context, job) {
     const child = spawn(binary, ['--host', host, '--port', String(port),
         '--models-preset', file + '.ini', '--models-max', '1', '--offline', '--no-ui', '--timeout', '7200',
         '--cors-origins', origin],
-        { cwd: dirname(binary), windowsHide: true, env: profileEnv(name, context.env), stdio: ['ignore', log, log] });
+        { cwd: dirname(binary), windowsHide: true, env: profileEnv(name, context.env, { sharedBench }), stdio: ['ignore', log, log] });
     const done = new Promise(resolve => {
         child.once('error', e => resolve(e.message));
         child.once('exit', (code, signal) => resolve('exit ' + (code ?? signal)));
@@ -652,11 +680,16 @@ export async function runServer(name, context, job) {
     try {
         context.signal?.throwIfAborted();
         if (!child.pid) throw Error(await done);
+        context.onSpawn?.(child.pid);
         const props = await ready(alias, alive, api, wait, expectedContext);
         if (!alive()) throw Error(await done);
         owned = ownsListener(child.pid);
         if (!owned) throw Error('Cannot confirm the owner of the Glimmer port.');
         const memory = allocation(await readFile(file + '.log', 'utf8'));
+        if (sharedBench && (!memory.ffn?.host || memory.ffn.budgetMiB > sharedBenchMiB.device ||
+            memory.mappedFFN !== memory.ffn.host || !memory.modelBuffersMiB.CPU_Mapped || !memory.mappedVisionMiB)) {
+            throw Error('Не подтверждено чтение FFN из файла при заданном бюджете карты');
+        }
         if (Boolean(draft) !== memory.dflash2) throw Error('Wrong speculative decoder. Inspect ' + file + '.log');
         if (!isSupportedFtype(props.model_ftype)) throw Error('Expected NVFP4 or IQ3_XXS on ' + alias);
         const fullGpu = Boolean(hybrid && !memory.ffn && !memory.modelBuffersMiB.CUDA_Host);
@@ -691,7 +724,7 @@ export async function runServer(name, context, job) {
         if (!alive() || !ownsListener(child.pid)) throw Error('Glimmer stopped during warmup.');
         const initialEdition = await readEdition(work).catch(() => 'standard');
         if (initialEdition === 'uncensored') await setLoadedEdition('uncensored', alias);
-        if (slotCache) await restoreSlotCache(name, alias, slotCache, weightsForPreset).catch(e => console.warn('Slot restore skipped:', e.message));
+        if (slotCache) await restoreSlotCache(name, alias, slotCache, weightsForPreset, api, postWorker, identity).catch(e => console.warn('Slot restore skipped:', e.message));
         const key = instanceKey(await api('/models'), alias);
         signal = await serviceSignal(work, { name, pid: child.pid, key, edition: initialEdition, cvec: Boolean(weightsForPreset.cvec) });
         context.onStage?.('ready', { name, id: signal.id, edition: initialEdition });
@@ -703,7 +736,8 @@ export async function runServer(name, context, job) {
         if (!alive() && current() && !context.signal?.aborted) throw Error('Server stopped: ' + await done);
     } finally {
         if (current() && !context.signal?.aborted && owned && alive() && ownsListener(child.pid)) {
-            if (slotCache && !job) await saveSlotCache(name, alias, slotCache, weightsForPreset).catch(() => {});
+            if (slotCache && !job && signal) await saveSlotCache(name, alias, slotCache, weightsForPreset, api, postWorker, identity)
+                .catch(e => console.warn('Slot save skipped:', e.message));
             await api('/models/unload?wait=1', { model: alias }, 30000).catch(() => {});
         }
         close();
@@ -766,35 +800,56 @@ export async function saveCvecEnabled(enabled, dir = work) {
     return value;
 }
 
-function slotMeta(name, weights) {
+export async function slotIdentity(name, weights, verified = new Map(), signal) {
     const p = profile(name);
-    return {
-        name,
-        context: p.context,
-        kv: p.kv,
-        swaKv: p.dflashFast ? 'f16' : p.kv,
-        model: (p.gsq && weights.gsq) || (p.lungo && weights.lungo) || (p.hybrid && weights.espresso) || weights.model || '',
-        cvec: weights.cvec || '',
-    };
+    const files = {};
+    for (const [key, path] of Object.entries(profileFiles(p, weights))) {
+        if (path) files[key] = { path, sha256: verified.get(path) ?? await fileSha256(path, signal) };
+    }
+    return { version: 2, name, context: p.context, kv: p.kv, swaKv: p.dflashFast ? 'f16' : p.kv, files };
 }
 
-export async function saveSlotCache(name, alias, slotCache, weights, get = api, post = postWorker) {
-    const filename = `slot-${name}.bin`;
+async function slotScale(identity, alias, get) {
+    if (!identity.files.refusal && !identity.files.lora) return 0;
+    const live = await getLoadedEdition(alias, get);
+    if (!live.available) throw Error('Сервер не подтвердил состояние адаптера');
+    return live.scale;
+}
+
+export async function saveSlotCache(name, alias, slotCache, weights, get = api, post = postWorker, identity) {
+    identity ??= await slotIdentity(name, weights);
+    const filename = 'slot-' + name + '.bin';
+    const pending = 'slot-' + name + '-' + randomUUID() + '.tmp';
+    const tempPath = join(slotCache, pending);
     const workerPort = childPort(await get('/models'), alias);
-    await post(workerPort, '/slots/0?action=save', { filename }, 8000);
-    await save(join(slotCache, `slot-${name}.meta.json`), slotMeta(name, weights));
+    const scale = await slotScale(identity, alias, get);
+    try {
+        await post(workerPort, '/slots/0?action=save', { filename: pending }, 25000);
+        if (scale !== await slotScale(identity, alias, get)) throw Error('Во время сохранения сменился режим модели');
+        const sha256 = await fileSha256(tempPath);
+        await rename(tempPath, join(slotCache, filename));
+        // Если процесс прервётся между двумя заменами, старая подпись не подойдёт к новому файлу.
+        await save(join(slotCache, 'slot-' + name + '.meta.json'), { identity, scale, sha256 });
+    } finally {
+        await rm(tempPath, { force: true });
+    }
     return filename;
 }
 
-export async function restoreSlotCache(name, alias, slotCache, weights, get = api, post = postWorker) {
-    const filename = `slot-${name}.bin`;
+export async function restoreSlotCache(name, alias, slotCache, weights, get = api, post = postWorker, identity) {
+    const filename = 'slot-' + name + '.bin';
     const binPath = join(slotCache, filename);
-    const metaPath = join(slotCache, `slot-${name}.meta.json`);
+    const metaPath = join(slotCache, 'slot-' + name + '.meta.json');
     if (!existsSync(binPath) || !existsSync(metaPath)) return false;
-    const saved = JSON.parse(await readFile(metaPath, 'utf8'));
-    if (!isDeepStrictEqual(saved, slotMeta(name, weights))) return false;
+    let saved;
+    try { saved = JSON.parse(await readFile(metaPath, 'utf8')); }
+    catch (e) { if (e instanceof SyntaxError) return false; throw e; }
+    if (saved?.identity?.version !== 2) return false;
+    identity ??= await slotIdentity(name, weights);
+    if (!isDeepStrictEqual(saved.identity, identity) || saved.scale !== await slotScale(identity, alias, get)) return false;
+    if (saved.sha256 !== await fileSha256(binPath)) return false;
     const workerPort = childPort(await get('/models'), alias);
-    await post(workerPort, '/slots/0?action=restore', { filename }, 8000);
+    await post(workerPort, '/slots/0?action=restore', { filename }, 25000);
     console.log('Slot KV restored:', filename);
     return true;
 }
@@ -865,7 +920,7 @@ export async function main([action, ...args], { signal, onStage } = {}) {
             console.log(JSON.stringify({ saved, active: live }));
             return;
         }
-        const edition = await saveEdition(arg, work);
+        const edition = editionName(arg);
         const info = await serviceInfo(work).catch(() => null);
         if (info && ownsListener(info.pid)) {
             if (info.engine === 'basalt') {
@@ -874,8 +929,10 @@ export async function main([action, ...args], { signal, onStage } = {}) {
                 return;
             }
             await setLoadedEdition(edition, profile(info.name).alias);
+            await saveEdition(edition, work);
             console.log('Switched running Glimmer to ' + edition + '.');
         } else {
+            await saveEdition(edition, work);
             console.log('Saved Glimmer edition: ' + edition + '.');
         }
         return;
@@ -926,17 +983,15 @@ export async function main([action, ...args], { signal, onStage } = {}) {
     // Повторяем проверку перед каждым новым процессом, поскольку загрузка и подбор могут занять время.
     let name = arg;
     if (action === 'serve' && !name) {
-        name = existsSync(choice) ? savedProfile(JSON.parse(await readFile(choice, 'utf8'))) : 'gsq';
+        name = defaultProfile;
     }
     checkCommit(windowsMemory(), action === 'tune' ? 'gsq32' : name);
     signal?.throwIfAborted();
     onStage?.('checking', { name });
-    const weightMode = action === 'serve'
-        ? (profile(name).gsq ? 'gsq' : profile(name).lungo ? 'lungo' : profile(name).hybrid ? 'espresso' : 'full')
-        : 'all';
-    const loadedWeights = await ensureWeights(signal, weightMode);
+    const verified = new Map();
+    const loadedWeights = await ensureWeights(signal, action === 'serve' ? weightMode(name) : 'all', verified);
     if (!process.env.GLIMMER_CVEC && !(await readCvecEnabled(work))) delete loadedWeights.cvec;
-    const context = { folder, env, weights: loadedWeights, binary, devices, signal, onStage };
+    const context = { folder, env, weights: loadedWeights, verified, binary, devices, signal, onStage };
     if (action === 'serve') {
         return runServer(name, context);
     }

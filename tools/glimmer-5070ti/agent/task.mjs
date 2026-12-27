@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
+import { statSync } from 'node:fs';
 import { normalize, relative, resolve } from 'node:path';
-import { checkResult, codeFile, commandInfo, commandList, diff, editor, fingerprint, harmless, inspection, isInside, requestedCommands, revision, script } from './checks.mjs';
+import { checkResult, codeFile, commandInfo, commandList, commandText, diff, discoverChecks, editor, fingerprint, harmless, inspection, isInside, requestedCommands, requestedDirectories, revision, script } from './checks.mjs';
 
 const editRequest = /(?:^|[^\p{L}])(?:исправь|почини|поправь|устрани|вылечи|реализуй|сделай(?!\s+(?:кратк|пересказ|резюме|обзор|разбор|вывод))|создай|собери(?!\s+(?:сводк|пересказ|отч[её]т в чате))|спроектируй|внедри|настрой|подключи|автоматизируй|оптимизируй|ускорь|сократи|уменьши|доведи|убери|удали|избавься|приведи в порядок|замени|обнови|перепиши|внеси (?:правки|изменения)|добавь (?:в|тесты?|поддержку|кнопку|функцию)|измени (?:в|файл|код)|отредактируй|отрефактори|обеспечь|fix|resolve|eliminate|implement|build|create|design|make(?!\s+(?:a summary|an overview))|configure|automate|optimize|speed up|reduce|remove|clean up|replace|update|upgrade|refactor|patch)(?![\p{L}\d])/iu;
 const checkRequest = /(?:запусти|прогони|выполни (?:тест|команд|провер|сборк|прогон)|протестируй|проверь (?:тест|сборк)|run (?:the )?(?:tests?|checks?|npm|node|cargo|pytest))/iu;
@@ -28,6 +29,21 @@ function stripOrcaMail(raw) {
     return raw;
 }
 
+// «После сборки запусти тесты» требует тестов, а «после тестов запусти сборку»
+// требует сборки. Явно названные команды проверяются отдельно от вводных слов.
+function requestedChecks(intent) {
+    const text = intent
+        .replace(/(?<![\p{L}])(?:после|перед|до|при|для|из-за|во время)\s+(?:сборк[ие]|сборкой|тестов|тестах|тестами|тестирования)(?![\p{L}])/giu, '')
+        .replace(/\b(?:after|before|during|for) (?:the )?(?:build|tests?)\b/giu, '')
+        .split('\n')
+        .filter(line => /(?<![\p{L}])(?:запусти|прогони|выполни|проверь|сделай|пересобери|собери|протестируй|run|execute|check|verify)(?![\p{L}])/iu.test(line))
+        .join('\n');
+    return {
+        tests: /(?:протестируй|(?<![\p{L}])тест(?:ы|ирование|а|ов)?(?![\p{L}])|\btests?\b)/iu.test(text),
+        build: /(?:(?:пере)?собери|сборку|(?:запусти|прогони|выполни|проверь) сборки|\bbuild\b)/iu.test(text),
+    };
+}
+
 // Требования к инструментам относятся к поручению, а не к цитате
 // для редактуры, вопросу или прямо исключённому действию.
 function plan(raw) {
@@ -41,23 +57,25 @@ function plan(raw) {
     const body = raw.split(/(?<=[?!.])\s+|\n/u).filter(line => !question.test(line.trim())).join('\n');
     const ordinary = !body || (inChat && editRequest.test(header));
     const readonly = noEdit.test(raw);
-    const prompt = body.split(/[,;!\n]|\s+(?:и|но|а|затем)\s+(?=запусти|выполни|прогони|run )/iu)
+    const prompt = requestedDirectories(body).split(/[,;!\n]|\s+(?:и|но|а|затем)\s+(?=запусти|выполни|прогони|run )/iu)
         .map(part => part.replace(/(?:не (?:запускай|выполняй|прогоняй)|do not run).*/iu, ''))
         .join('\n');
     const commands = requestedCommands(prompt);
     const intent = commands.reduce((text, cmd) => text.replaceAll(cmd, ' '), prompt);
-    const change = !ordinary && !readonly && editRequest.test(intent);
-    const explicitRun = checkRequest.test(prompt) || (commands.length > 0 && /выполни/iu.test(prompt));
+    const editIntent = intent.replace(/\b(?:before|after|during|run|verify|check) (?:the )?build\b/giu, '');
+    const change = !ordinary && !readonly && editRequest.test(editIntent);
+    const explicitRun = checkRequest.test(prompt) || (commands.length > 0 && /выполни|проверь/iu.test(prompt));
     const skip = noRun.test(raw) && !explicitRun;
     const run = !ordinary && !skip && (explicitRun || (change && commands.length > 0));
+    const checks = requestedChecks(intent);
     return {
         readonly, change, skip, run,
         diff: !ordinary && /(?:покажи|сверь|выполни|проверь|посмотри|show|review) (?:итоговый )?[\x60«]?(?:git )?(?:diff|дифф)(?![\p{L}-])/iu.test(prompt),
         addTests: change && /(?:добавь|допиши|напиши|создай|add) (?:(?!и |запусти|прогони|run )[\p{L}\d-]+ ){0,5}(?:тест|регрессионн|tests?)/iu.test(intent),
         commands: run ? commands : [],
         before: run && /(?:до (?:и после|правок|исправлени[яй]|изменени[яй])|перед (?:правк|изменени)|before and after)/iu.test(prompt),
-        tests: run && (commands.some(cmd => commandInfo(cmd)?.tests) || /(?:тест|\btests?\b)/iu.test(intent)),
-        build: run && (commands.some(cmd => commandInfo(cmd)?.build) || /(?:сборк|\bbuild\b)/iu.test(intent)),
+        tests: run && (commands.some(cmd => commandInfo(cmd)?.tests) || checks.tests),
+        build: run && (commands.some(cmd => commandInfo(cmd)?.build) || checks.build),
     };
 }
 
@@ -115,9 +133,27 @@ export function restore(branch) {
     }
 }
 
+// Удаление собственного черновика меняет версию, поэтому после него нужна
+// новая проверка. Пропажа исходного файла по-прежнему блокирует подтверждение.
+function currentTree(task, cwd) {
+    return revision(cwd, task.files, undefined, task.originals);
+}
+
 export function startCall(task, cwd, name, input) {
-    if (editor(name)) return { file: fingerprint(cwd, input.path) };
-    if (script(name) && (commandList(input.command).length || diff(input.command))) return { tree: revision(cwd, task.files), version: task.revision };
+    if (editor(name)) return { file: fingerprint(cwd, input.path, true) };
+    if (script(name)) {
+        const commands = commandList(input.command);
+        if (commands.length || diff(input.command)) {
+            const prior = { tree: currentTree(task, cwd), version: task.revision };
+            // Ненулевой код цепочки до правок может означать, что папки
+            // ещё не было и оболочка остановилась до запуска проверки.
+            if (!task.changed && commands[0]?.dir) {
+                try { prior.directoryReady = statSync(resolve(cwd, commands[0].dir)).isDirectory(); }
+                catch { prior.directoryReady = false; }
+            }
+            return prior;
+        }
+    }
     return {};
 }
 
@@ -182,7 +218,7 @@ export function record(task, cwd, event, prior = {}) {
     if (script(name) && structuredContent?.exit_code === 0 && !isError && !inspection(input.command)) task.ran = true;
     task.errors = task.errors.filter(x => x.name !== key || (x.kind !== name && !(editor(name) && editor(x.kind))));
     if (script(name) && diff(input.command) && structuredContent?.exit_code === 0) {
-        const tree = revision(cwd, task.files);
+        const tree = currentTree(task, cwd);
         task.diff = prior.version === task.revision && tree && tree === prior.tree ? { tree, version: task.revision } : null;
     }
     if (commands.length) {
@@ -195,15 +231,15 @@ export function record(task, cwd, event, prior = {}) {
             task.revision++;
             return;
         }
-        const tree = revision(cwd, task.files);
+        const tree = currentTree(task, cwd);
         const stable = prior.version === task.revision && tree && tree === prior.tree;
         for (const command of commands) {
             const earlier = task.checks.find(x => x.key === command.key);
             const baseline = earlier?.baseline ?? (!task.changed && stable && command.tests ? result.executed : undefined);
             const data = command.tests ? result : { exit: result.exit, ok: result.ok, reason: result.reason };
             const check = { ...command, ...data, baseline, tree: stable ? tree : null, version: task.revision };
-            if (!task.changed && result.exit !== null) {
-                const cmd = (command.dir ? 'cd ' + command.dir + ' && ' : '') + command.cmd;
+            if (!task.changed && result.exit !== null && (!command.dir || result.ok || prior.directoryReady)) {
+                const cmd = commandText(command);
                 if (!task.before.includes(cmd)) task.before.push(cmd);
             }
             task.checks = [...task.checks.filter(x => x.key !== command.key), check].slice(-32);
@@ -238,9 +274,10 @@ export function record(task, cwd, event, prior = {}) {
     }
 }
 
-function matches(check, command) {
+function matches(check, command, cwd = process.cwd()) {
     const wanted = commandInfo(command);
-    return wanted && check && (!wanted.dir || wanted.dir === check.dir) && wanted.suite === check.suite;
+    return wanted && check && wanted.suite === check.suite &&
+        relative(resolve(cwd, wanted.dir), resolve(cwd, check.dir ?? '')) === '';
 }
 
 export function requirements(task, cwd) {
@@ -248,13 +285,13 @@ export function requirements(task, cwd) {
     const suites = checks.filter(x => x.tests);
     if (target.readonly && task.edits > task.readonlyFrom) return { issue: 'нарушен запрос только для чтения', stop: true };
     if (target.before && changed && (!task.before.length ||
-        target.commands.some(cmd => !task.before.some(actual => matches(commandInfo(actual), cmd))))) {
+        target.commands.some(cmd => !task.before.some(actual => matches(commandInfo(actual), cmd, cwd))))) {
         return { issue: 'нет запрошенного запуска до правок. Не откатывай изменения ради отчёта', stop: true };
     }
-    const tree = revision(cwd, files);
+    const tree = currentTree(task, cwd);
     const valid = check => check.ok && check.version === task.revision && tree && check.tree === tree;
     const red = checks.filter(check => !check.ok).at(-1);
-    const missing = target.commands.filter(cmd => !checks.some(check => matches(check, cmd) && valid(check)));
+    const missing = target.commands.filter(cmd => !checks.some(check => matches(check, cmd, cwd) && valid(check)));
     const needCheck = !target.skip && (target.commands.length > 0 || target.tests || (changed && files.some(codeFile)));
     let issue;
     if (red) issue = red.key + ' — ' + red.reason +
@@ -276,6 +313,23 @@ export function requirements(task, cwd) {
     else if (task.errors.length && !checks.some(valid)) issue = 'есть неустранённая ошибка инструмента ' + task.errors.at(-1).kind;
     if (issue) return { issue, stop: !!(red && (target.readonly || target.skip)) };
     return {};
+}
+
+export function repairPrompt(task, cwd, issue = '') {
+    const bounds = task.target.readonly ? ' Файлы проекта не изменяй.' : '';
+    const blocked = ' Если есть препятствие, укажи его и что осталось сделать. Соблюдай исходные ограничения.';
+    if (/нет успешного запуска на текущих файлах|проверка устарела|нет проверки актуальной версии/iu.test(issue)) {
+        const commands = task.target.commands ?? [];
+        const choices = commands.length ? commands : discoverChecks(cwd);
+        const hint = commands.length ? ' Запрошенные команды — ' + commands.map(c => '«' + c + '»').join(', ') + '.' :
+            choices.length ? ' Выбери подходящую проверку проекта из ' + choices.join(', ') + '.' : '';
+        // Обычный запрет повторяться здесь противоречит требованию заново проверить текущие файлы.
+        return 'Подтверди результат на текущих файлах.' + bounds + hint +
+            ' Заверши дополнительные проверки до итогового запуска. Каждую итоговую команду выполни отдельно и дословно, без пайпов и перенаправлений.' +
+            ' Для подпапки используй «cd папка && команда». При успехе сразу ответь без новых вызовов инструментов. При ошибке выясни причину.' + blocked;
+    }
+    return 'Продолжи исходную задачу с учётом замечания к проверке.' + bounds +
+        ' Выясни причину и перепроверь результат. Не повторяй без изменений действие с тем же результатом.' + blocked;
 }
 
 export function reviewing(task) {

@@ -6,7 +6,10 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { setup, syncExtension } from './agent-setup.mjs';
 import { accountPath, configure } from './pi.mjs';
-import { gsqTarget, leanDrafter, qwen4Basalt, refusalVector, visionProjector } from './weights.mjs';
+import { target, gsqTarget, leanDrafter, qwen4Basalt, refusalVector, visionProjector } from './weights.mjs';
+import { customTargets } from './hybrid.mjs';
+import { defaultProfile, profile, isBasaltProfile } from './profiles.mjs';
+import { serviceInfo, ownsListener } from './run.mjs';
 
 const toolsDir = dirname(fileURLToPath(import.meta.url));
 const rootDir = resolve(toolsDir, '../../..');
@@ -20,6 +23,7 @@ const testFiles = [
     join(toolsDir, 'pi-test.test.mjs'),
     join(toolsDir, 'bench.test.mjs'),
     join(toolsDir, 'eval-tasks.test.mjs'),
+    join(rootDir, 'local/bench/compare.test.mjs'),
     join(rootDir, 'local/desktop/orca.test.mjs'),
 ].filter(existsSync);
 
@@ -32,7 +36,11 @@ function report(ok, label, detail = '') {
 // 1. Синхронизация конфигов Pi и установленного расширения glimmer-local
 const piRoot = accountPath(process.env.PI_CODING_AGENT_DIR);
 try {
-    await configure(piRoot);
+    // Во время работы вспомогательного профиля не меняем размер его окна в Pi.
+    const service = await serviceInfo(join(rootDir, 'llama.cpp/build-glimmer/glimmer'));
+    const name = service?.name && !isBasaltProfile(service.name) && ownsListener(service.pid)
+        ? service.name : defaultProfile;
+    await configure(piRoot, undefined, profile(name).context);
     const synced = await syncExtension(piRoot);
     const st = await setup('status', piRoot);
     const ok = (st.state === 'установлено' && st.matchesSource === true && !st.issues?.length) || st.state === 'отключено';
@@ -59,15 +67,21 @@ for (const [label, path, required] of binaries) {
 // 3. Размеры основных весов (мгновенная проверка по stat без долгого чтения GGUF)
 const weightsDir = process.env.GLIMMER_WEIGHTS ||
     join(process.env.LOCALAPPDATA || join(homedir(), '.cache'), 'glimmer-5070ti', 'weights');
+const primary = customTargets[profile(defaultProfile).custom];
+const localPath = spec => process.env[spec.variable] || join(weightsDir, spec.filename);
+const canBuild = !process.env[primary.variable] && !existsSync(localPath(primary)) &&
+    [gsqTarget, target].every(spec => existsSync(localPath(spec)));
+if (canBuild) console.log('INFO Glimmer соберётся из двух исходных файлов при запуске.');
 const weightSpecs = [
-    ['Glimmer 128K (GSQ)', gsqTarget, true],
+    ...(canBuild ? [['GSQ', gsqTarget, true], ['NVFP4', target, true]]
+        : [['Glimmer ' + (profile(defaultProfile).context / 1024) + 'K', primary, true]]),
     ['DFlash-2 Lean', leanDrafter, true],
     ['Vision mmproj (Q8_0)', visionProjector, true],
     ['Refusal vector', refusalVector, true],
     ['Qwen4 Unbound (Basalt)', qwen4Basalt, false],
 ];
 for (const [label, spec, required] of weightSpecs) {
-    const p = join(weightsDir, spec.filename);
+    const p = localPath(spec);
     let size = -1;
     try { size = statSync(p).size; } catch {}
     if (size === spec.bytes) {

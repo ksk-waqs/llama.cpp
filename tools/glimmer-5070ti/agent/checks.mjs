@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { existsSync, lstatSync, readFileSync, realpathSync } from 'node:fs';
-import { isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 
 // Команду исполняет штатный инструмент Pi. Здесь разбираем только свидетельство о проверке.
 // Нельзя засчитывать код последнего звена конвейера или вывод echo вместо результата тестов.
@@ -94,12 +94,29 @@ export const script = name => name === 'bash' || name === 'powershell';
 export const editor = name => name === 'edit' || name === 'write';
 export const codeFile = path => !/(?:^|[\\/])(?:\.(?:gitignore|gitattributes|editorconfig|dockerignore|npmignore|prettierignore|eslintignore)|LICENSE(?:\.[\w-]+)?)$|\.(?:mdx?|rst|txt|adoc|log|svg|csv)$/i.test(path);
 
+// Только буквальные пути. Сохраняем папку в поручении и в записях до и после правок.
+const location = String.raw`(?:cd|Set-Location(?:[ \t]+-(?:Literal)?Path)?)[ \t]+([\p{L}\p{N}_.:/\\-]+|"[\p{L}\p{N}_.:/\\ -]+"|'[\p{L}\p{N}_.:/\\ -]+')`;
+const guardedLocation = new RegExp(`^${location}[ \\t]*&&[ \\t]*`, 'iu');
+const precedingLocation = new RegExp(`\\b${location}[ \\t]*&&[ \\t]*$`, 'iu');
+const plainLocation = new RegExp(`\\b${location}[ \\t]*;[ \\t]*`, 'giu');
+
+export function commandText({ dir, cmd }) {
+    if (!dir) return cmd;
+    return 'cd ' + (dir.includes(' ') ? '"' + dir + '"' : dir) + ' && ' + cmd;
+}
+
 export function commandInfo(raw) {
     if (typeof raw !== 'string' || raw.length > 512 || /[\n\r\0]/.test(raw)) return;
     let cmd = raw.trim();
     let dir = '';
-    const cd = /^(?:cd|Set-Location)\s+([\p{L}\p{N}_.:/\\-]+)\s*(?:&&|;)\s*(.*)$/iu.exec(cmd);
-    if (cd) [, dir, cmd] = cd;
+    // После «;» оболочка может выполнить тесты в прежнем каталоге и вернуть 0.
+    // Успех команды с && подтверждает также переход в каталог.
+    const cd = guardedLocation.exec(cmd);
+    if (cd) {
+        dir = cd[1].replace(/^["']|["']$/g, '');
+        if (!dir.trim() || dir.startsWith('-')) return;
+        cmd = cmd.slice(cd[0].length);
+    }
     cmd = cmd.replace(/(?: +2>(?:&1|\/dev\/null|nul))+$/i, '');
     // Пробелы внутри кавычек относятся к одному пути. Подстановки, операторы
     // оболочки и незакрытые кавычки не принимаем за отдельные аргументы.
@@ -131,15 +148,24 @@ export function commandList(raw) {
     const psGuarded = /^(.+?)\s*;\s*if\s*\(\s*(?:\$LASTEXITCODE\s*-eq\s*0|\$\?)\s*\)\s*\{\s*([^{};]+?)\s*\}$/iu.exec(raw.trim());
     if (psGuarded) {
         const first = commandInfo(psGuarded[1]);
-        const prefix = first?.dir ? `cd ${first.dir} && ` : '';
-        const second = commandInfo(prefix + psGuarded[2]);
+        // Set-Location не обновляет LASTEXITCODE. Для вложенного каталога
+        // вся цепочка должна использовать &&.
+        if (first?.dir) return [];
+        const second = commandInfo(psGuarded[2]);
         return first && second && [first, second].filter(c => c.tests).length <= 1 ? [first, second] : [];
     }
-    const parts = raw.trim().split(/\s*&&\s*/);
-    const prefix = /^(?:cd|Set-Location)\s+[\p{L}\p{N}_.:/\\-]+$/iu.test(parts[0]) ? 'cd ' + parts.shift().replace(/^(?:cd|Set-Location)\s+/iu, '') + ' && ' : '';
+    const text = raw.trim();
+    const prefix = guardedLocation.exec(text)?.[0] ?? '';
+    const parts = text.slice(prefix.length).split(/\s*&&\s*/);
     if (parts.length < 2 || parts.length > 8) return [];
     const commands = parts.map(part => commandInfo(prefix + part));
     return commands.every(Boolean) && commands.filter(c => c.tests).length <= 1 ? commands : [];
+}
+
+// В поручении сохраняем нужную папку даже при небезопасном разделителе.
+// Фактически выполненные команды через это преобразование не проходят.
+export function requestedDirectories(prompt) {
+    return prompt.replace(plainLocation, 'cd $1 && ');
 }
 
 export function requestedCommands(prompt) {
@@ -147,11 +173,21 @@ export function requestedCommands(prompt) {
     const prose = prompt.replace(/[`«]([^`»\r\n]+)[`»]/g, (match, raw) => {
         const members = commandList(raw);
         if (!members.length) return match;
-        explicit.push(...members.map(c => (c.dir ? 'cd ' + c.dir + ' && ' : '') + c.cmd));
+        explicit.push(...members.map(commandText));
         return ' ';
     });
-    const candidates = prose.match(/(?:\bpwsh (?:-NoProfile )?-File [\w./\\-]+\.ps1|\bnode (?:--check [\w./\\-]+\.[cm]?[jt]s|--test(?: (?:[\w./\\-]+\.[cm]?[tj]s|"[^"\r\n]+\.[cm]?[tj]s"|'[^'\r\n]+\.[cm]?[tj]s'))*|(?:[\w./\\-]+[\\/])?(?:test|verify|check)(?:[-.][\w.-]+)*\.[cm]?[jt]s)|\b(?:pnpm|npm|yarn|bun) (?:run )?(?:test|typecheck|lint|check|build|verify|validate)(?::[\w-]+)?|(?:(?:\.[\\/])?gradlew(?:\.bat)?|\bgradle) (?:test|check|build)|\buv run (?:pytest|ruff check)\b|\bbiome (?:check|lint|ci)\b|\boxlint\b|\boxfmt --check\b|\bcargo (?:test|check|build|clippy)(?: (?:(?:-p|--package|--test|--bin|--features) [\w-]+|--(?:lib|workspace|all-features|release|tests)))*|\b(?:python3? -m )?pytest\b|\bgo (?:test|vet)\b|\bdotnet test\b)/gi) ?? [];
-    return [...new Set([...explicit, ...candidates.filter(x => commandInfo(x))])].slice(0, 12);
+    const candidates = prose.matchAll(/(?:\bpwsh (?:-NoProfile )?-File [\w./\\-]+\.ps1|\bnode (?:--check [\w./\\-]+\.[cm]?[jt]s|--test(?: (?:[\w./\\-]+\.[cm]?[tj]s|"[^"\r\n]+\.[cm]?[tj]s"|'[^'\r\n]+\.[cm]?[tj]s'))*|(?:[\w./\\-]+[\\/])?(?:test|verify|check)(?:[-.][\w.-]+)*\.[cm]?[jt]s)|\b(?:pnpm|npm|yarn|bun) (?:run )?(?:test|typecheck|lint|check|build|verify|validate)(?::[\w-]+)?|(?:(?:\.[\\/])?gradlew(?:\.bat)?|\bgradle) (?:test|check|build)|\buv run (?:pytest|ruff check)\b|\bbiome (?:check|lint|ci)\b|\boxlint\b|\boxfmt --check\b|\bcargo (?:test|check|build|clippy)(?: (?:(?:-p|--package|--test|--bin|--features) [\w-]+|--(?:lib|workspace|all-features|release|tests)))*|\b(?:python3? -m )?pytest\b|\bgo (?:test|vet)\b|\bdotnet test\b)/gi);
+    let end = 0, prefix = '';
+    for (const match of candidates) {
+        const between = prose.slice(end, match.index);
+        if (!/^\s*&&\s*$/.test(between)) {
+            prefix = precedingLocation.exec(between)?.[0] ?? '';
+        }
+        end = match.index + match[0].length;
+        const command = commandInfo(prefix + match[0]);
+        if (command) explicit.push(commandText(command));
+    }
+    return [...new Set(explicit)].slice(0, 12);
 }
 
 // Авторазведка штатных команд проверки проекта, когда пользователь поставил цель
@@ -241,12 +277,23 @@ export function isInside(root, name) {
 
 // Проверяем только обычные файлы, явно изменённые через Pi. Обход всего дерева
 // на каждой реплике и чтение внешних ссылок не нужны.
-export function fingerprint(cwd, name) {
+const absent = 'absent';
+
+export function fingerprint(cwd, name, allowAbsent = false) {
     if (typeof name !== 'string' || !name || name.length > 2048) return null;
     try {
         const path = resolve(cwd, name);
-        if (!inside(cwd, path) || !inside(realpathSync(cwd), realpathSync(path))) return null;
-        const stat = lstatSync(path);
+        if (!inside(cwd, path)) return null;
+        const root = realpathSync(cwd);
+        const stat = lstatSync(path, { throwIfNoEntry: false });
+        if (!stat) {
+            if (!allowAbsent) return null;
+            // Отсутствие подтверждаем только в доступной папке внутри проекта.
+            // Оборванная ссылка, запрет чтения или пропавшая папка не подходят.
+            const parent = realpathSync(dirname(path));
+            return parent === root || inside(root, parent) ? absent : null;
+        }
+        if (!inside(root, realpathSync(path))) return null;
         if (!stat.isFile()) return null;
         if (stat.size > 4 * 1024 * 1024) return [stat.size, stat.mtimeMs, stat.ctimeMs, stat.ino].join('/');
         return createHash('sha256').update(readFileSync(path)).digest('hex');
@@ -255,10 +302,10 @@ export function fingerprint(cwd, name) {
     }
 }
 
-export function revision(cwd, files, originals) {
+export function revision(cwd, files, originals, initial) {
     const hash = createHash('sha256');
     for (const [index, name] of files.entries()) {
-        const value = originals ? originals[index] : fingerprint(cwd, name);
+        const value = originals ? originals[index] : fingerprint(cwd, name, initial?.[index] === absent);
         if (value == null) return null;
         hash.update(JSON.stringify([name, value]));
     }

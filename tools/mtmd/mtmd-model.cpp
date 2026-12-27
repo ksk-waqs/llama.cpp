@@ -25,6 +25,54 @@
 #include <functional>
 #include <float.h>
 
+#ifdef _WIN32
+#   ifndef NOMINMAX
+#       define NOMINMAX
+#   endif
+#   ifndef WIN32_LEAN_AND_MEAN
+#       define WIN32_LEAN_AND_MEAN
+#   endif
+#   include <windows.h>
+#   include <io.h>
+
+// Проектор Glimmer занимает около 1960 МиБ. На CPU достаточно буфера
+// поверх неизменяемого GGUF, без второй копии в лимите выделения Windows.
+static void map_glimmer_vision(mtmd_model & model, const std::string & path,
+                               const std::map<std::string, size_t> & offsets) {
+    std::unique_ptr<FILE, decltype(&fclose)> file(ggml_fopen(path.c_str(), "rb"), fclose);
+    if (!file) {
+        throw std::runtime_error("Cannot open Glimmer vision GGUF");
+    }
+    HANDLE handle = reinterpret_cast<HANDLE>(_get_osfhandle(_fileno(file.get())));
+    LARGE_INTEGER length;
+    if (!GetFileSizeEx(handle, &length) || length.QuadPart <= 0 || uint64_t(length.QuadPart) > SIZE_MAX) {
+        throw std::runtime_error("Invalid Glimmer vision GGUF length");
+    }
+    const size_t size = size_t(length.QuadPart);
+    HANDLE section = CreateFileMappingW(handle, nullptr, PAGE_READONLY, 0, 0, nullptr);
+    if (!section) {
+        throw std::runtime_error("Cannot map Glimmer vision GGUF");
+    }
+    auto * data = static_cast<uint8_t *>(MapViewOfFile(section, FILE_MAP_READ, 0, 0, size));
+    CloseHandle(section);
+    if (!data) {
+        throw std::runtime_error("Cannot read mapped Glimmer vision GGUF");
+    }
+    model.mapped_weights.reset(data, UnmapViewOfFile);
+    model.buf.reset(ggml_backend_cpu_buffer_from_ptr(data, size));
+    ggml_backend_buffer_set_usage(model.buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+    for (auto * t = ggml_get_first_tensor(model.ctx_data.get()); t; t = ggml_get_next_tensor(model.ctx_data.get(), t)) {
+        const size_t off = offsets.at(t->name);
+        if (off >= size || off % ggml_backend_buffer_get_alignment(model.buf.get()) != 0 ||
+            ggml_backend_buffer_get_alloc_size(model.buf.get(), t) > size - off ||
+            ggml_backend_tensor_alloc(model.buf.get(), t, data + off) != GGML_STATUS_SUCCESS) {
+            throw std::runtime_error(mtmd_format("Invalid Glimmer vision tensor %s", t->name));
+        }
+    }
+    LOG_INF("Glimmer vision: mapped %.2f MiB read-only on CPU\n", double(size) / (1024 * 1024));
+}
+#endif
+
 //
 // mtmd_model_loader
 //
@@ -4731,6 +4779,18 @@ struct mtmd_model_loader {
             if (progress_callback){
                 progress_callback(0.0, progress_callback_user_data);
             }
+
+#ifdef _WIN32
+            const char * map_vision = std::getenv("LLAMA_GLIMMER_MAP_VISION");
+            if (!no_alloc && model.proj_type == PROJECTOR_TYPE_MUSE_GLIMMER_1_5 && model.modality == MTMD_MODALITY_VISION &&
+                    buft == ggml_backend_cpu_buffer_type() && map_vision && std::strcmp(map_vision, "1") == 0) {
+                map_glimmer_vision(model, fname, tensor_offset);
+                if (progress_callback && !progress_callback(1.0f, progress_callback_user_data)) {
+                    throw std::runtime_error("Glimmer vision loading cancelled");
+                }
+                return;
+            }
+#endif
 
             // compute total tensor data size for progress reporting
             size_t total_data_size = 0;

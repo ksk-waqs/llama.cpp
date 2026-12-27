@@ -6,6 +6,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { homedir } from 'node:os';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { defaultProfile, isBasaltProfile, profile } from './profiles.mjs';
 
 export function accountPath(value, home = homedir()) {
     if (!value) return join(home, '.pi', 'agent');
@@ -32,7 +33,7 @@ export function legacyProvider(id = 'glimmer-df', baseUrl = 'http://127.0.0.1:99
     };
 }
 
-export function provider(id = 'glimmer-df', baseUrl = 'http://127.0.0.1:9931/v1', contextWindow = 131072, maxTokens = 16384) {
+export function provider(id = 'glimmer-df', baseUrl = 'http://127.0.0.1:9931/v1', contextWindow = profile(defaultProfile).context, maxTokens = 16384) {
     const qwenMap = { off: 'none', minimal: 'low', low: 'low', medium: 'high', high: 'high', xhigh: 'xhigh', max: 'xhigh' };
     const models = [{
         id, contextWindow, maxTokens, reasoning: true, input: ['text', 'image'],
@@ -141,14 +142,20 @@ export function isOwnedCompactionOverride(entry) {
     return keys.every(k => Number.isSafeInteger(entry[k]) && entry[k] > 0);
 }
 
-export async function configure(root, backups = join(process.env.LOCALAPPDATA || homedir(), 'glimmer-5070ti', 'pi-backups')) {
+export async function configure(root, backups = join(process.env.LOCALAPPDATA || homedir(), 'glimmer-5070ti', 'pi-backups'),
+        contextWindow = profile(defaultProfile).context) {
+    if (![32768, 131072, 262144].includes(contextWindow)) throw Error('Неизвестный размер окна Glimmer');
+    // Начинаем сжатие до того, как для полного ответа перестанет хватать места.
+    const glimmer = provider('glimmer-df', undefined, contextWindow);
+    const reserveTokens = glimmer.models[0].maxTokens;
+    const keepRecentTokens = contextWindow === 32768 ? 8192 : contextWindow === 131072 ? 24576 : 32768;
     const changes = (await Promise.all([
         prepare(root, 'models.json', [
-            [['providers', 'glimmer-local'], provider(), isOwnedGlimmerProvider],
+            [['providers', 'glimmer-local'], glimmer, isOwnedGlimmerProvider],
         ]),
         prepare(root, 'settings.json', [
             [['compaction', 'modelOverrides', 'glimmer-local/glimmer-df'],
-                { reserveTokens: 12288, keepRecentTokens: 24576 },
+                { reserveTokens, keepRecentTokens },
                 isOwnedCompactionOverride],
             [['compaction', 'modelOverrides', 'glimmer-local/qwen4-unbound'],
                 { reserveTokens: 16384, keepRecentTokens: 32768 },
@@ -189,7 +196,9 @@ export async function configure(root, backups = join(process.env.LOCALAPPDATA ||
 
 if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.meta.url) {
     try {
-        await configure(accountPath(process.env.PI_CODING_AGENT_DIR));
+        const requested = process.argv[2];
+        const name = requested && requested !== 'tune' && !isBasaltProfile(requested) ? requested : defaultProfile;
+        await configure(accountPath(process.env.PI_CODING_AGENT_DIR), undefined, profile(name).context);
     } catch (e) {
         console.error(e.message);
         process.exitCode = 1;

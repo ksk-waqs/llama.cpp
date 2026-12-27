@@ -32,8 +32,9 @@ void llama_model_muse_glimmer::load_arch_tensors(llama_model_loader & ml) {
     const char * map_ffn = std::getenv("LLAMA_GLIMMER_MAP_FFN");
     int ffn_flags = 0;
     if (map_ffn && std::strcmp(map_ffn, "1") == 0) {
-        if (!embedding_flags || ftype() != LLAMA_FTYPE_MOSTLY_NVFP4 || ml.files.size() != 1) {
-            throw std::runtime_error("mapped FFN requires a single NVFP4 GGUF and --lazy-mode on");
+        const bool supported = ftype() == LLAMA_FTYPE_MOSTLY_NVFP4 || ftype() == LLAMA_FTYPE_MOSTLY_IQ3_XXS;
+        if (!embedding_flags || !supported || ml.files.size() != 1) {
+            throw std::runtime_error("mapped FFN requires a single NVFP4 or IQ3_XXS GGUF and --lazy-mode on");
         }
         ffn_flags = llama_model_loader::TENSOR_MAP_HOST;
     }

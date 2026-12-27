@@ -1791,6 +1791,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
             echo_cooldown[seq_id]   = 0;
             last_echo_burst[seq_id] = 0;
             planners[seq_id].doubt  = 0.3f;
+            planners[seq_id].echo.reset();
         }
 
         common_speculative_impl_draft_dflash::begin(seq_id, prompt);
@@ -1798,6 +1799,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
 
     void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) override {
         if (!is_other && seq_id >= 0 && seq_id < (llama_seq_id) n_seq) {
+            planners[seq_id].echo.accept(n_accepted);
             if (last_echo_burst[seq_id] > 0) {
                 // При расхождении скопированного кода сразу переключаемся на DFlash-2 на следующие два раунда.
                 if ((int32_t) n_accepted * 2 < last_echo_burst[seq_id]) {
@@ -1841,6 +1843,8 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
 
             if (dp.prompt) {
                 planners[seq_id].echo.follow(*dp.prompt, dp.id_last);
+            } else {
+                planners[seq_id].echo.reset();
             }
 
             const int32_t eff_n_max = dp.n_max > 0 ? std::min<int32_t>(params.n_max, dp.n_max) : params.n_max;
