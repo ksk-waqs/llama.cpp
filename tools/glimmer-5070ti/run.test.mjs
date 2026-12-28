@@ -240,6 +240,15 @@ test('ускоренный профиль не меняет остальные �
     }
 });
 
+test('автоматический выбор ядра для длинного входа ограничен рабочим Glimmer 256K', () => {
+    const clean = serverEnv('test', { GGML_CUDA_FA_NO_MMA_QUANT: '1', GGML_CUDA_GLIMMER_LONG_PREFILL: '1' });
+    for (const name of ['glimmer','gsq','gsq256','custom11','custom58','lungo','base']) {
+        const env = profileEnv(name, clean);
+        assert.equal(env.GGML_CUDA_GLIMMER_LONG_PREFILL, name === 'glimmer' ? '1' : undefined);
+        assert.equal(env.GGML_CUDA_FA_NO_MMA_QUANT, undefined);
+    }
+});
+
 test('отдельно учитываются число матриц в RAM и срабатывание опережающей загрузки', () => {
     const initial = 'Glimmer FFN: 57/156 matrices on host, projected 12584 MiB on device, budget 12600 MiB\n' +
         'tensor token_embd.weight (size = 1362 MiB) lazy read enabled\n';
@@ -287,7 +296,7 @@ test('обе сборки Glimmer сохраняют режим GSQ 128K и тр
     assert.equal(weightMode('gsq32'), 'gsq');
     assert.equal(weightMode('lungo'), 'lungo');
     assert.equal(weightMode('espresso'), 'espresso');
-    assert.deepEqual(profileEnv(defaultProfile, {}), profileEnv('gsq', {}));
+    assert.deepEqual(profileEnv(defaultProfile, {}), { ...profileEnv('gsq', {}), GGML_CUDA_GLIMMER_LONG_PREFILL: '1' });
     for (const [name, extra] of [['custom11', 472], ['custom58', 854]]) {
         assert.equal(preset(name, w), original.replace('model = base.gguf', 'model = ' + w[name]));
         assert.deepEqual(profileEnv(name, {}), profileEnv('gsq', {}));

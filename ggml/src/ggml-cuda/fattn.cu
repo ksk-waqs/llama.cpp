@@ -764,6 +764,56 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_head_size(ggml_backend_cuda_
     }
 }
 
+// При префилле множество тайлов читает одни и те же K/V. Распаковываем одну
+// группу в FP16 и используем готовое двухстадийное ядро с асинхронной загрузкой.
+// Отбор по форме одинаков при резервировании графа и при запуске.
+static bool glimmer_grouped_prefill(int device, const ggml_tensor * dst) {
+    static const bool enabled = [] {
+        const char * opt = getenv("GGML_CUDA_GLIMMER_LONG_PREFILL");
+        return opt && strcmp(opt, "1") == 0 && !getenv("GGML_CUDA_FA_NO_MMA_QUANT");
+    }();
+    if (!enabled || ggml_cuda_info().devices[device].cc != GGML_CUDA_CC_BLACKWELL) {
+        return false;
+    }
+    const ggml_tensor * Q = dst->src[0];
+    const ggml_tensor * K = dst->src[1];
+    const ggml_tensor * V = dst->src[2];
+    const ggml_tensor * mask = dst->src[3];
+    // Небольшие пакеты, включая проверку дерева DFlash, читают Q4_0 напрямую.
+    return Q->ne[1] >= 128 && K->ne[1] >= 16384 && K->ne[1] % FATTN_KQ_STRIDE == 0 &&
+           K->type == GGML_TYPE_Q4_0 && V->type == GGML_TYPE_Q4_0 &&
+           Q->ne[0] == 128 && K->ne[0] == 128 && V->ne[0] == 128 &&
+           Q->ne[2] == 32 && K->ne[2] == 2 && V->ne[2] == 2 && Q->ne[3] == 1 &&
+           K->ne[1] == V->ne[1] && K->ne[3] == 1 && V->ne[3] == 1 &&
+           mask && mask->ne[2] == 1 &&
+           !dst->src[4] && !dst->src[5] && !ggml_flash_attn_ext_bias_is_indexed(dst) &&
+           ggml_get_op_params_i32(dst, 1) == 0 && ggml_get_op_params_i32(dst, 4) == 0 &&
+           ggml_is_contiguous(dst);
+}
+
+static void glimmer_prefill_groups(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    // Не разрезаем ось контекста. Каждая голова по-прежнему видит всю историю.
+    // Временный результат и K/V после него переиспользуются на том же потоке.
+    ggml_tensor q = *dst->src[0], k = *dst->src[1], v = *dst->src[2], out = *dst;
+    q.ne[2] /= 2;
+    k.ne[2] = v.ne[2] = 1;
+    out.ne[1] /= 2;
+    out.nb[2] /= 2;
+    out.nb[3] /= 2;
+    out.src[0] = &q;
+    out.src[1] = &k;
+    out.src[2] = &v;
+    out.data = (char *) dst->data + ggml_nbytes(dst);
+    for (int h = 0; h < 2; ++h) {
+        q.data = (char *) dst->src[0]->data + h*q.ne[2]*q.nb[2];
+        k.data = (char *) dst->src[1]->data + h*k.nb[2];
+        v.data = (char *) dst->src[2]->data + h*v.nb[2];
+        ggml_cuda_flash_attn_ext_mma_f16_switch_head_size<GGML_TYPE_F16, GGML_TYPE_F16>(ctx, &out);
+        CUDA_CHECK(cudaMemcpy2DAsync((char *) dst->data + h*out.nb[2], dst->nb[2], out.data, out.nb[2],
+                                    out.nb[2], out.ne[2], cudaMemcpyDeviceToDevice, ctx.stream()));
+    }
+}
+
 static bool ggml_cuda_flash_attn_ext_mma_f16_can_use_quant(const ggml_tensor * dst) {
     static const bool disable = getenv("GGML_CUDA_FA_NO_MMA_QUANT") != nullptr;
     if (disable) {
@@ -803,6 +853,10 @@ static void ggml_cuda_flash_attn_ext_mma_f16(ggml_backend_cuda_context & ctx, gg
         }
     }
 
+    if (glimmer_grouped_prefill(ctx.device, dst)) {
+        glimmer_prefill_groups(ctx, dst);
+        return;
+    }
     if (ggml_cuda_flash_attn_ext_mma_f16_can_use_quant(dst)) {
         if constexpr (GGML_CUDA_FA_Q4_0_Q4_0) {
             if (K->type == GGML_TYPE_Q4_0) {
@@ -1262,6 +1316,11 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
             need_f16_V = need_f16_K;
             break;
         case BEST_FATTN_KERNEL_MMA_F16:
+            if (glimmer_grouped_prefill(device, dst)) {
+                // Выход и его половина кратны 128 байтам. В резерв входит одна голова K и V.
+                return ggml_nbytes(dst) + ggml_nbytes(dst)/2 +
+                       (ggml_nelements(K) + ggml_nelements(V))/2*sizeof(half);
+            }
             need_f16_K = !ggml_cuda_flash_attn_ext_mma_f16_can_use_quant(dst);
             need_f16_V = need_f16_K;
             break;

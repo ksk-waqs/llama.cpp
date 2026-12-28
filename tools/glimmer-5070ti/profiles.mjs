@@ -155,6 +155,7 @@ export function profileEnv(name, env, { sharedBench = false } = {}) {
     return {
         ...env,
         LLAMA_GLIMMER_FIT_FFN: '1',
+        ...(name === 'glimmer' && { GGML_CUDA_GLIMMER_LONG_PREFILL: '1' }),
         GGML_OP_OFFLOAD_MIN_BATCH: p.mapped ? '32' : '4',
         ...(p.prefetch && { LLAMA_GLIMMER_PREFETCH: '1' }),
         ...((p.mapped || sharedBench) && { LLAMA_GLIMMER_MAP_FFN: '1' }),

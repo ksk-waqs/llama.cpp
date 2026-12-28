@@ -1614,6 +1614,19 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
         }
     }
 
+    // Пороги Glimmer, неполный пакет, шаг между строками кэша и обычное декодирование.
+    // Эти размеры нужны только при явной проверке профиля на GPU.
+    if (std::getenv("GGML_CUDA_GLIMMER_LONG_PREFILL")) {
+        for (int nb : {16, 127, 128, 129, 512}) {
+            test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {16, 1}, 16384, nb, true, false,
+                    0, 0, GGML_PREC_F32, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0, {0, 2, 1, 3}, nb == 129));
+        }
+        for (int kv : {16128, 16640}) {
+            test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {16, 1}, kv, 128, true, false,
+                    0, 0, GGML_PREC_F32, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0, {0, 2, 1, 3}));
+        }
+    }
+
     // Small head sizes can need fewer threads than the default scalar Vulkan workgroup.
     for (int h : {8, 16}) {
         for (int nb : {1, 5}) {
