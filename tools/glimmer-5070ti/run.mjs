@@ -61,10 +61,18 @@ export const mappedMinimumMiB = 6000;
 export const qwen4MinimumMiB = Object.freeze({ commit: 11264, ram: 8192, vram: 7168 });
 
 // Только стенд с чтением FFN из файла и без кэша прошлых диалогов.
-// Для всех вариантов один бюджет карты. У обычного запуска сохраняются свои пороги.
+// Внутри каждого сравнения бюджет карты неизменен. В обычном запуске свои пороги.
 export const sharedBenchMiB = Object.freeze({ commit: 12800, ram: 11000, vram: 8192, device: 6144 });
-export function sharedBenchBudget(budget) {
-    const { commit, ram, vram, device } = sharedBenchMiB;
+const glimmerBenchMiB = Object.freeze({ commit: 16384, ram: 11000, vram: 10560, device: 9472 });
+export function sharedBenchLimits(name) {
+    if (name === 'glimmer') return glimmerBenchMiB;
+    const p = profile(name);
+    if (!p.gsq || p.context !== 131072) throw Error('Общий стенд требует GSQ 128K или Glimmer 256K');
+    return sharedBenchMiB;
+}
+
+export function sharedBenchBudget(budget, name = 'gsq') {
+    const { commit, ram, vram, device } = sharedBenchLimits(name);
     if (![budget?.commitFreeMiB, budget?.ramFreeMiB, budget?.freeMiB, budget?.cudaFreeMiB].every(Number.isFinite) ||
         budget.commitFreeMiB < commit || budget.ramFreeMiB < ram || budget.freeMiB < vram ||
         budget.cudaFreeMiB - budget.fitTargetMiB < device) {
@@ -615,8 +623,10 @@ export async function runServer(name, context, job) {
     const hostMemory = context.devices && windowsMemory();
     const available = context.devices ? { ...memoryBudget(context.devices, device().gpu.initialFreeMiB, margin), ...hostMemory } : null;
     const sharedBench = context.sharedBench === true;
-    if (sharedBench && (!job || !profile(name).gsq || expectedContext !== 131072)) throw Error('Только для стенда GSQ 128K');
-    const budget = sharedBench ? sharedBenchBudget(available) : mapped ? mappedBudget(available) : available;
+    const stockTopK = context.stockTopK === true;
+    if (stockTopK && (!job || name !== 'glimmer')) throw Error('Исходный TOP_K доступен только на стенде Glimmer');
+    if (sharedBench && !job) throw Error('Бюджет стенда доступен только при сравнении');
+    const budget = sharedBench ? sharedBenchBudget(available, name) : mapped ? mappedBudget(available) : available;
     if (budget) console.log('Memory before loading:', budget);
     const warning = sharedBench ? null : memoryWarning(budget, name);
     if (warning) console.warn(warning);
@@ -638,7 +648,7 @@ export async function runServer(name, context, job) {
     const child = spawn(binary, ['--host', host, '--port', String(port),
         '--models-preset', file + '.ini', '--models-max', '1', '--offline', '--no-ui', '--timeout', '7200',
         '--cors-origins', origin],
-        { cwd: dirname(binary), windowsHide: true, env: profileEnv(name, context.env, { sharedBench }), stdio: ['ignore', log, log] });
+        { cwd: dirname(binary), windowsHide: true, env: profileEnv(name, context.env, { sharedBench, stockTopK }), stdio: ['ignore', log, log] });
     const done = new Promise(resolve => {
         child.once('error', e => resolve(e.message));
         child.once('exit', (code, signal) => resolve('exit ' + (code ?? signal)));
@@ -669,7 +679,7 @@ export async function runServer(name, context, job) {
         owned = ownsListener(child.pid);
         if (!owned) throw Error('Cannot confirm the owner of the Glimmer port.');
         const memory = allocation(await readFile(file + '.log', 'utf8'));
-        if (sharedBench && (!memory.ffn?.host || memory.ffn.budgetMiB > sharedBenchMiB.device ||
+        if (sharedBench && (!memory.ffn?.host || memory.ffn.budgetMiB !== sharedBenchLimits(name).device ||
             memory.mappedFFN !== memory.ffn.host || !memory.modelBuffersMiB.CPU_Mapped || !memory.mappedVisionMiB)) {
             throw Error('Не подтверждено чтение FFN из файла при заданном бюджете карты');
         }

@@ -4707,6 +4707,19 @@ void add_eval_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
             test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {n, 2, 1, 3}, k, true));
         }
     }
+    // Формы выходных оценок драфтера и проверки дерева Glimmer.
+    if (std::getenv("GGML_CUDA_GLIMMER_DFLASH")) {
+        for (int k : {16, 64}) {
+            for (int rows : {2, 8, 15, 16, 32}) {
+                if (k == 16 && (rows == 8 || rows == 16)) {
+                    continue; // Уже проверяются ниже.
+                }
+                for (bool ties : {false, true}) {
+                    test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {202048, rows, 1, 1}, k, ties));
+                }
+            }
+        }
+    }
     // a selection of the indexer of sparse attention, with more ties at the threshold than slots
     test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {1088, 2048, 1, 1}, 512, true));
 

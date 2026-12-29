@@ -8,7 +8,7 @@ import { createServer } from 'node:net';
 import { allocation, basaltInstanceKey, basaltReady, checkCommit, checkPort, getLoadedEdition, instanceKey, mappedBudget, memoryBudget, memoryWarning, minimumCommitMiB, ownsListener, pruneRunFolders, readCvecEnabled, readEdition, ready, resolveListenerPid, restoreSlotCache, saveCvecEnabled, saveEdition, savedProfile, saveSlotCache, selectGPU, serverEnv, serviceSignal, setLoadedEdition, stopService, triggerAnswerNow, tune, watchBasaltLoaded, watchLoaded } from './run.mjs';
 import { anyProfile, basaltConfig, childPort, defaultProfile, weightMode, editionName, isBasaltProfile, isEdition, isSupportedFtype, profile, profileEnv, profiles, preset, ranking, verdict } from './profiles.mjs';
 import { accountPath, configure, legacyProvider } from './pi.mjs';
-import { sharedBenchBudget, sharedBenchMiB } from './run.mjs';
+import { sharedBenchBudget, sharedBenchLimits, sharedBenchMiB } from './run.mjs';
 
 const gpu = { name: 'NVIDIA GeForce RTX 5070 Ti' };
 test('Pi account directory matches the client for absolute paths and home aliases', () => {
@@ -240,11 +240,12 @@ test('ускоренный профиль не меняет остальные �
     }
 });
 
-test('автоматический выбор ядра для длинного входа ограничен рабочим Glimmer 256K', () => {
-    const clean = serverEnv('test', { GGML_CUDA_FA_NO_MMA_QUANT: '1', GGML_CUDA_GLIMMER_LONG_PREFILL: '1' });
+test('ускорения длинного входа и DFlash ограничены рабочим Glimmer 256K', () => {
+    const clean = serverEnv('test', { GGML_CUDA_FA_NO_MMA_QUANT: '1', GGML_CUDA_GLIMMER_LONG_PREFILL: '1', GGML_CUDA_GLIMMER_DFLASH: '1' });
     for (const name of ['glimmer','gsq','gsq256','custom11','custom58','lungo','base']) {
         const env = profileEnv(name, clean);
         assert.equal(env.GGML_CUDA_GLIMMER_LONG_PREFILL, name === 'glimmer' ? '1' : undefined);
+        assert.equal(env.GGML_CUDA_GLIMMER_DFLASH, name === 'glimmer' ? '1' : undefined);
         assert.equal(env.GGML_CUDA_FA_NO_MMA_QUANT, undefined);
     }
 });
@@ -296,7 +297,7 @@ test('обе сборки Glimmer сохраняют режим GSQ 128K и тр
     assert.equal(weightMode('gsq32'), 'gsq');
     assert.equal(weightMode('lungo'), 'lungo');
     assert.equal(weightMode('espresso'), 'espresso');
-    assert.deepEqual(profileEnv(defaultProfile, {}), { ...profileEnv('gsq', {}), GGML_CUDA_GLIMMER_LONG_PREFILL: '1' });
+    assert.deepEqual(profileEnv(defaultProfile, {}), { ...profileEnv('gsq', {}), GGML_CUDA_GLIMMER_LONG_PREFILL: '1', GGML_CUDA_GLIMMER_DFLASH: '1' });
     for (const [name, extra] of [['custom11', 472], ['custom58', 854]]) {
         assert.equal(preset(name, w), original.replace('model = base.gguf', 'model = ' + w[name]));
         assert.deepEqual(profileEnv(name, {}), profileEnv('gsq', {}));
@@ -324,6 +325,23 @@ test('фиксированный бюджет стенда требует нез
     assert.throws(() => checkCommit(budget, 'gsq'));
     const bench = { sharedBench: true };
     assert.throws(() => preset('gsq256', paths, 512, bench));
+    assert.throws(() => sharedBenchLimits('gsq256'));
+    assert.throws(() => sharedBenchBudget(initial, 'glimmer'));
+    const limits = sharedBenchLimits('glimmer');
+    const enough = { ...memoryBudget('CUDA0: RTX 5070 Ti (16275 MiB, 15037 MiB free)', limits.vram, 512),
+        ramFreeMiB: limits.ram, commitFreeMiB: limits.commit };
+    const full = sharedBenchBudget(enough, 'glimmer');
+    assert.equal(full.fitTargetMiB + limits.device, enough.cudaFreeMiB);
+    for (const key of ['ramFreeMiB','commitFreeMiB','freeMiB']) {
+        assert.throws(() => sharedBenchBudget({ ...enough, [key]: enough[key] - 1 }, 'glimmer'));
+    }
+    const files = { ...paths, custom11: '11.gguf', leanDraft: 'lean.gguf', mmproj: 'vision.gguf' };
+    const current = profileEnv('glimmer', {}, bench);
+    assert.deepEqual(profileEnv('glimmer', {}, { ...bench, stockTopK: true }),
+        { ...current, GGML_CUDA_GLIMMER_DFLASH: '0' });
+    assert.match(preset('glimmer', files, full.additionalMiB, bench), /ctx-size = 262144\n/);
+    assert.equal(profileEnv('glimmer', {}, bench).LLAMA_GLIMMER_MAP_FFN, '1');
+    assert.equal(profileEnv('glimmer', {}).LLAMA_GLIMMER_MAP_FFN, undefined);
     const ini = preset('gsq', paths, budget.additionalMiB, bench);
     assert.equal(profileEnv('gsq', {}, bench).LLAMA_GLIMMER_MAP_FFN, '1');
     assert.equal(profileEnv('gsq', {}).LLAMA_GLIMMER_MAP_FFN, undefined);

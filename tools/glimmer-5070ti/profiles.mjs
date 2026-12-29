@@ -149,13 +149,13 @@ export function weightMode(name) {
 }
 
 // Переменные действуют только в дочерних процессах конкретного профиля.
-export function profileEnv(name, env, { sharedBench = false } = {}) {
+export function profileEnv(name, env, { sharedBench = false, stockTopK = false } = {}) {
     const p = profile(name);
     if (!p.ffn) return env;
     return {
         ...env,
         LLAMA_GLIMMER_FIT_FFN: '1',
-        ...(name === 'glimmer' && { GGML_CUDA_GLIMMER_LONG_PREFILL: '1' }),
+        ...(name === 'glimmer' && { GGML_CUDA_GLIMMER_LONG_PREFILL: '1', GGML_CUDA_GLIMMER_DFLASH: stockTopK ? '0' : '1' }),
         GGML_OP_OFFLOAD_MIN_BATCH: p.mapped ? '32' : '4',
         ...(p.prefetch && { LLAMA_GLIMMER_PREFETCH: '1' }),
         ...((p.mapped || sharedBench) && { LLAMA_GLIMMER_MAP_FFN: '1' }),
@@ -222,7 +222,7 @@ export function preset(name, weights, additionalMiB = 0, { sharedBench = false }
     // Для отдельного сравнения на занятой карте хостовые FFN читаются из файла.
     // Без второго кэша промптов запуск не резервирует ещё до 8 ГиБ.
     if (sharedBench) {
-        if (!p.gsq || p.context !== 131072) throw Error('Общий стенд требует GSQ 128K');
+        if (!p.gsq || (name !== 'glimmer' && p.context !== 131072)) throw Error('Общий стенд требует GSQ 128K или Glimmer 256K');
         Object.assign(options, { 'cache-ram': 0, 'ctx-checkpoints': 0, threads: 6, 'threads-batch': 6 });
     }
     if (p.threads) Object.assign(options, { threads: p.threads, 'threads-batch': p.threads });

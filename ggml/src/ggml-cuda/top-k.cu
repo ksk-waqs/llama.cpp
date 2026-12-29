@@ -250,6 +250,154 @@ static __global__ void top_k_radix_gather(
     }
 }
 
+#if defined(__CUDACC__) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+// DFlash-2, Glimmer. Ключ сохраняет все биты логита и разрешает равенство
+// в пользу меньшего ID, как top_k_radix_gather. Веса повторно не квантуются.
+namespace glimmer_top {
+using key_t = unsigned long long;
+constexpr int vocab = 202048;
+constexpr int stripes = 128;
+constexpr int capacity = 512;
+struct row {
+    key_t maxima[stripes];
+    key_t candidates[capacity];
+    int count;
+};
+
+static __device__ __forceinline__ key_t key(float x, int id) {
+    return (key_t(top_k_float_to_ordered(x)) << 32) | ~unsigned(id);
+}
+
+static __device__ __forceinline__ key_t warp_max(key_t v) {
+#if __CUDA_ARCH__ >= 800
+    unsigned hi = __reduce_max_sync(0xffffffffu, unsigned(v >> 32));
+    return (key_t(hi) << 32) | __reduce_max_sync(0xffffffffu, unsigned(v >> 32) == hi ? unsigned(v) : 0u);
+#else
+    for (int step = 16; step; step >>= 1) {
+        v = max(v, __shfl_xor_sync(0xffffffffu, v, step));
+    }
+    return v;
+#endif
+}
+
+static __global__ void maxima(const float * src, row * rows) {
+    __shared__ key_t warp[8];
+    const int lane = threadIdx.x & 31, group = threadIdx.x >> 5;
+    const int r = blockIdx.y;
+    src += r*vocab;
+    key_t best = 0;
+    for (int i = blockIdx.x*256 + threadIdx.x; i < vocab; i += 256*stripes) {
+        best = max(best, key(src[i], i));
+    }
+    best = warp_max(best);
+    if (!lane) warp[group] = best;
+    __syncthreads();
+    if (!group) {
+        best = warp_max(warp[lane & 7]);
+        if (!lane) rows[r].maxima[blockIdx.x] = best;
+    }
+    if (!blockIdx.x && !threadIdx.x) rows[r].count = 0;
+}
+
+// В 16 группах по одному победителю или в 32 по два. Полосы не
+// пересекаются, поэтому K разных ключей гарантированно не ниже порога.
+template<int K>
+static __global__ void gather(const float * src, row * rows) {
+    const int lane = threadIdx.x & 31, r = blockIdx.y;
+    row & state = rows[r];
+    key_t first = 0, second = 0;
+    #pragma unroll
+    for (int i = 0; i < stripes; i += 32) {
+        const key_t v = state.maxima[i+lane];
+        second = max(second, min(first, v));
+        first = max(first, v);
+    }
+    const key_t grouped = K == 64 ? second : max(first, __shfl_xor_sync(0xffffffffu, first, 16));
+    const key_t floor = ~warp_max(~grouped);
+    src += r*vocab;
+    #pragma unroll
+    for (int j = 0; j < (vocab + 256*stripes - 1)/(256*stripes); ++j) {
+        const int i = (j*stripes + blockIdx.x)*256 + threadIdx.x;
+        const key_t val = i < vocab ? key(src[i], i) : 0;
+        unsigned mask = __ballot_sync(0xffffffffu, val >= floor);
+        if (mask) {
+            int off = 0;
+            if (!lane) off = atomicAdd(&state.count, __popc(mask));
+            off = __shfl_sync(0xffffffffu, off, 0) + __popc(mask & ((1u << lane) - 1u));
+            if (val >= floor && off < capacity) state.candidates[off] = val;
+        }
+    }
+}
+
+// Для сильно сгруппированных оценок порог может пропустить слишком много
+// кандидатов. Тогда ищем точный порог по всем битам исходной строки.
+template<int K>
+static __global__ void finish(const float * src, int * dst, const row * rows) {
+    const int r = blockIdx.x, tid = threadIdx.x;
+    const row & state = rows[r];
+    const int n = state.count;
+    dst += r*K;
+    if (n <= capacity) {
+        __shared__ key_t values[capacity];
+        if (tid < n) values[tid] = state.candidates[tid];
+        __syncthreads();
+        if (tid >= n) return;
+        const key_t val = values[tid];
+        int rank = 0;
+        #pragma unroll 8
+        for (int j = 0; j < n; ++j) rank += values[j] > val;
+        if (rank < K) dst[rank] = ~unsigned(val);
+        return;
+    }
+    src += r*vocab;
+    __shared__ unsigned hist[256];
+    __shared__ int count;
+    __shared__ key_t threshold;
+    if (tid == 0) {
+        count = K;
+        threshold = 0;
+    }
+    __syncthreads();
+    for (int bit = 56; bit >= 0; bit -= 8) {
+        if (tid < 256) hist[tid] = 0;
+        __syncthreads();
+        const key_t prefix = threshold;
+        const key_t mask = (~key_t(255) << bit);
+        for (int i = tid; i < vocab; i += capacity) {
+            const key_t v = key(src[i], i);
+            if ((v & mask) == prefix) atomicAdd(&hist[(v >> bit) & 255], 1u);
+        }
+        __syncthreads();
+        if (!tid) {
+            for (int bin = 255; bin >= 0; --bin) {
+                if (hist[bin] >= unsigned(count)) {
+                    threshold |= key_t(bin) << bit;
+                    break;
+                }
+                count -= hist[bin];
+            }
+        }
+        __syncthreads();
+    }
+    if (!tid) count = 0;
+    __syncthreads();
+    for (int i = tid; i < vocab; i += capacity) {
+        if (key(src[i], i) >= threshold) dst[atomicAdd(&count, 1)] = i;
+    }
+}
+
+template<int K>
+static void select(ggml_cuda_pool & pool, const float * src, int * dst, int n, cudaStream_t stream) {
+    ggml_cuda_pool_alloc<row> temp(pool, n);
+    const dim3 grid(stripes, n);
+    maxima<<<grid, 256, 0, stream>>>(src, temp.ptr);
+    gather<K><<<grid, 256, 0, stream>>>(src, temp.ptr);
+    finish<K><<<n, capacity, 0, stream>>>(src, dst, temp.ptr);
+    CUDA_CHECK(cudaGetLastError());
+}
+}
+#endif
+
 static void top_k_radix_cuda(
         ggml_cuda_pool & pool,
         const float * src, int * dst, int ncols, int64_t nrows, int k, cudaStream_t stream) {
@@ -336,6 +484,18 @@ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     ggml_cuda_pool & pool  = ctx.pool();
 
     const int device = ggml_cuda_get_device();
+#if defined(__CUDACC__) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    static const bool glimmer = [] {
+        const char * opt = getenv("GGML_CUDA_GLIMMER_DFLASH");
+        return opt && strcmp(opt, "1") == 0;
+    }();
+    if (glimmer && ggml_cuda_info().devices[device].cc == GGML_CUDA_CC_BLACKWELL &&
+            ncols == glimmer_top::vocab && nrows > 1 && nrows <= 32 && (k == 16 || k == 64)) {
+        if (k == 16) glimmer_top::select<16>(pool, src0_d, dst_d, nrows, stream);
+        else glimmer_top::select<64>(pool, src0_d, dst_d, nrows, stream);
+        return;
+    }
+#endif
 
 #ifdef CUB_TOP_K_AVAILABLE
     // a single row always uses DeviceTopK if available
