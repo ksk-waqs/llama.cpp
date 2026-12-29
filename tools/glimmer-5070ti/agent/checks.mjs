@@ -21,6 +21,7 @@ function purpose(values) {
     }
     let [action, sub, option] = args;
     if (tool === 'glimmer' && ['check', 'verify'].includes(action?.toLowerCase())) return 'check';
+    if (/^\.[\\/]check\.cmd$/i.test(executable) && !args.length) return 'check';
     if (tool === 'npx') return purpose(args.slice(action === '--no-install' ? 1 : 0));
     if (['uv', 'poetry'].includes(tool) && action === 'run' && sub) return purpose(args.slice(1));
     if (['pwsh', 'powershell'].includes(tool) && args.length) {
@@ -128,7 +129,7 @@ export function commandInfo(raw) {
         (/^["']/.test(x) && (x.length < 3 || x.at(-1) !== x[0] || values[i].endsWith('\\'))) ||
         (values[i].includes(' ') && !/[./\\]/.test(values[i])))) return;
     cmd = values.map(x => x.includes(' ') ? '"' + x + '"' : x).join(' ');
-    if (/(?:^| )(?:-h|--help|--version|--list(?:Tests)?|--collect-only|--no-run|--dry-run|--if-present|--watch|--passWithNoTests)(?: |$|=)/i.test(cmd)) return;
+    if (/(?:^| )(?:-h|--help|--version|--list(?:Tests)?|--collect-only|--no-run|--dry-run|--if-present|--watch|--fix|--write|--passWithNoTests)(?: |$|=)/i.test(cmd)) return;
     const kind = purpose(values);
     if (!kind) return;
     // Только способ запуска и оформление. Фильтр набора или другой каталог
@@ -177,7 +178,7 @@ export function requestedCommands(prompt) {
         explicit.push(...members.map(commandText));
         return ' ';
     });
-    const candidates = prose.matchAll(/(?:\bpwsh (?:-NoProfile )?-File [\w./\\-]+\.ps1|\bnode (?:--check [\w./\\-]+\.[cm]?[jt]s|--test(?: (?:[\w./\\-]+\.[cm]?[tj]s|"[^"\r\n]+\.[cm]?[tj]s"|'[^'\r\n]+\.[cm]?[tj]s'))*|(?:[\w./\\-]+[\\/])?(?:test|verify|check)(?:[-.][\w.-]+)*\.[cm]?[jt]s)|\b(?:pnpm|npm|yarn|bun) (?:run )?(?:test|typecheck|lint|check|build|verify|validate)(?::[\w-]+)?|(?:(?:\.[\\/])?gradlew(?:\.bat)?|\bgradle) (?:test|check|build)|\buv run (?:pytest|ruff check)\b|\bbiome (?:check|lint|ci)\b|\boxlint\b|\boxfmt --check\b|\bcargo (?:test|check|build|clippy)(?: (?:(?:-p|--package|--test|--bin|--features) [\w-]+|--(?:lib|workspace|all-features|release|tests)))*|\b(?:python3? -m )?pytest\b|\bgo (?:test|vet)\b|\bdotnet test\b)/gi);
+    const candidates = prose.matchAll(/(?:\.[\\/]check\.cmd\b|\bpwsh (?:-NoProfile )?-File [\w./\\-]+\.ps1|\bnode (?:--check [\w./\\-]+\.[cm]?[jt]s|--test(?: (?:[\w./\\-]+\.[cm]?[tj]s|"[^"\r\n]+\.[cm]?[tj]s"|'[^'\r\n]+\.[cm]?[tj]s'))*|(?:[\w./\\-]+[\\/])?(?:test|verify|check)(?:[-.][\w.-]+)*\.[cm]?[jt]s)|\b(?:pnpm|npm|yarn|bun) (?:run )?(?:test|typecheck|lint|check|build|verify|validate)(?::[\w-]+)?(?: (?:-- )?--run\b)?|(?:(?:\.[\\/])?gradlew(?:\.bat)?|\bgradle) (?:test|check|build)|\buv run (?:pytest|ruff check)\b|\bbiome (?:check|lint|ci)\b|\boxlint\b|\boxfmt --check\b|\bcargo (?:test|check|build|clippy)(?: (?:(?:-p|--package|--test|--bin|--features) [\w-]+|--(?:lib|workspace|all-features|release|tests)))*|\b(?:python3? -m )?pytest\b|\bgo (?:test|vet)\b|\bdotnet test\b)/gi);
     let end = 0, prefix = '';
     for (const match of candidates) {
         const between = prose.slice(end, match.index);
@@ -219,6 +220,7 @@ export function discoverChecks(cwd) {
     const add = cmd => { if (cmd && !found.includes(cmd) && found.length < 4) found.push(cmd); };
     try {
         if (existsSync(join(cwd, 'Glimmer.cmd'))) add(process.platform === 'win32' ? '.\\Glimmer.cmd check' : './Glimmer.cmd check');
+        if (existsSync(join(cwd, 'check.cmd'))) add('.\\check.cmd');
         if (existsSync(join(cwd, 'verify.ps1'))) add('pwsh -NoProfile -File verify.ps1');
         if (existsSync(join(cwd, 'tools', 'tasks', 'check.py'))) add('python tools/tasks/check.py');
         const pkgPath = join(cwd, 'package.json');
@@ -230,10 +232,16 @@ export function discoverChecks(cwd) {
                 (existsSync(join(cwd, 'pnpm-lock.yaml')) ? 'pnpm' :
                     (existsSync(join(cwd, 'bun.lock')) || existsSync(join(cwd, 'bun.lockb'))) ? 'bun' :
                         existsSync(join(cwd, 'yarn.lock')) ? 'yarn' : 'npm');
-            for (const key of ['test', 'check', 'typecheck', 'lint', 'verify', 'build']) {
-                if (typeof scripts[key] === 'string') {
-                    add(key === 'test' ? `${pm} test` : `${pm} run ${key}`);
-                }
+            for (const key of ['test', 'check', 'typecheck', 'validate', 'lint', 'verify', 'build']) {
+                const script = scripts[key];
+                if (typeof script !== 'string' || !script.trim()) continue;
+                // Проверка с автозаписью может изменить и чужие файлы. Учитываем также pre/post.
+                const related = [scripts['pre' + key], script, scripts['post' + key]].join(' ');
+                if (/(?:^|\s)--(?:fix|write|watch)(?:\s|=|$)/.test(related)) continue;
+                // bun test выбирает встроенный раннер, bun run test — скрипт из package.json.
+                const cmd = key === 'test' && pm !== 'bun' ? `${pm} test` : `${pm} run ${key}`;
+                const once = pm === 'npm' ? ' -- --run' : ' --run';
+                add(script.trim() === 'vitest' ? cmd + once : cmd);
             }
         }
         if (existsSync(join(cwd, 'Cargo.toml'))) {

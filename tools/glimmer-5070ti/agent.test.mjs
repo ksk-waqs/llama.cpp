@@ -34,6 +34,37 @@ function check(task, root, command = 'node --test', exit = 0, output = '# pass 3
 }
 const outcome = (task, root, text = 'Готово.') => decide(task, root, text).outcome;
 
+test('Для проверки проекта нужны его скрипты без автоправок или наблюдения', t => {
+    const root = directory(t);
+    const pkg = (pm, scripts) => writeFileSync(join(root, 'package.json'),
+        JSON.stringify({ packageManager: pm + '@1', scripts }));
+    pkg('bun', { test: 'vitest', lint: 'eslint . --fix', precheck: 'biome check --write .',
+        check: 'tsc', verify: 'vitest --watch', build: ' ', validate: 'node scripts/validate.mjs' });
+    assert.deepEqual(discoverChecks(root), ['bun run test --run', 'bun run validate']);
+    pkg('npm', { test: 'vitest', lint: 'eslint .', postlint: 'formatter --write .' });
+    assert.deepEqual(discoverChecks(root), ['npm test -- --run']);
+    pkg('bun', { test: 'vitest run', lint: 'eslint .', check: 'node check.mjs' });
+    assert.deepEqual(discoverChecks(root), ['bun run test', 'bun run check', 'bun run lint']);
+    for (const cmd of ['bun run test --run', 'npm test -- --run', 'pnpm test --run']) {
+        assert.ok(commandInfo(cmd)?.tests);
+        assert.deepEqual(requestedCommands('Запусти ' + cmd + '.'), [cmd]);
+    }
+    for (const cmd of ['pnpm run lint --fix', 'eslint . --fix', 'biome check --write .']) {
+        assert.equal(commandInfo(cmd), undefined);
+    }
+});
+
+test('В проекте с check.cmd видна штатная проверка, пустые команды не засчитываются', t => {
+    const root = directory(t);
+    writeFileSync(join(root, 'check.cmd'), '@exit /b 0');
+    const cmd = '.\\check.cmd';
+    assert.ok(discoverChecks(root).includes(cmd));
+    assert.equal(commandInfo(cmd)?.tests, false);
+    assert.deepEqual(requestedCommands('Выполни ' + cmd + ' перед коммитом.'), [cmd]);
+    assert.equal(commandInfo('check'), undefined);
+    assert.equal(commandInfo(cmd + ' --help'), undefined);
+});
+
 test('Распознаёт настоящие команды, в том числе из каталога пакета', () => {
     for (const cmd of ['node --test', 'node --test abc.test.ts', 'node test.mjs', 'npm test',
         'pnpm run check', 'cargo test --lib', 'cd ui && npm run build', 'python -m pytest', 'dotnet test']) {

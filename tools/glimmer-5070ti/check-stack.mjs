@@ -29,6 +29,7 @@ const testFiles = [
     join(toolsDir, 'eval-tasks.test.mjs'),
     join(rootDir, 'local/bench/compare.test.mjs'),
     join(rootDir, 'local/bench/exam.test.mjs'),
+    join(rootDir, 'local/bench/audit.test.mjs'),
     join(rootDir, 'local/desktop/orca.test.mjs'),
 ].filter(existsSync);
 
