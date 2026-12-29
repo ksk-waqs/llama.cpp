@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
-import { existsSync, lstatSync, readFileSync, realpathSync } from 'node:fs';
-import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 
 // Команду исполняет штатный инструмент Pi. Здесь разбираем только свидетельство о проверке.
 // Нельзя засчитывать код последнего звена конвейера или вывод echo вместо результата тестов.
@@ -190,6 +191,26 @@ export function requestedCommands(prompt) {
     return [...new Set(explicit)].slice(0, 12);
 }
 
+// 42s и idle_farm используют локальные SDK из ~/sdk даже без Go в PATH.
+// Путь строим из имён установленных SDK. Текст из go.mod не является командой.
+export function goExecutable(cwd, sdk = join(homedir(), 'sdk')) {
+    const bin = process.platform === 'win32' ? 'go.exe' : 'go';
+    try {
+        const mod = readFileSync(join(cwd, 'go.mod'), 'utf8');
+        const version = /^toolchain go(\d+\.\d+(?:\.\d+)?)\s*$/m.exec(mod)?.[1] ??
+            /^go (\d+\.\d+(?:\.\d+)?)\s*$/m.exec(mod)?.[1];
+        const compare = (a, b) => a.localeCompare(b, 'en', { numeric: true });
+        const versions = readdirSync(sdk).filter(name => /^go\d+\.\d+(?:\.\d+)?$/.test(name))
+            .filter(name => (!version || compare(name, 'go' + version) >= 0) && existsSync(join(sdk, name, 'bin', bin)));
+        const exact = versions.find(v => v === 'go' + version);
+        if (exact) return join(sdk, exact, 'bin', bin);
+        if (versions.length && !process.env.PATH?.split(delimiter).some(dir => isAbsolute(dir) && existsSync(join(dir, bin)))) {
+            return join(sdk, versions.sort(compare).at(-1), 'bin', bin);
+        }
+    } catch { /* Вне каталога SDK используем обычный поиск через PATH. */ }
+    return 'go';
+}
+
 // Авторазведка штатных команд проверки проекта, когда пользователь поставил цель
 // без диктовки конкретной команды запуска.
 export function discoverChecks(cwd) {
@@ -226,7 +247,10 @@ export function discoverChecks(cwd) {
         if (existsSync(join(cwd, 'pyproject.toml')) || existsSync(join(cwd, 'pytest.ini'))) {
             add(existsSync(join(cwd, 'uv.lock')) ? 'uv run pytest' : 'python -m pytest');
         }
-        if (existsSync(join(cwd, 'go.mod'))) add('go test ./...');
+        if (existsSync(join(cwd, 'go.mod'))) {
+            const tool = goExecutable(cwd);
+            add((word.test(tool) && !tool.includes(' ') ? tool : 'go') + ' test ./...');
+        }
     } catch {}
     return found;
 }

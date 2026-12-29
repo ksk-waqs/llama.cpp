@@ -1235,6 +1235,9 @@ test('buildRepoMap и lookupApi читают Svelte 5, локальные .d.ts 
         'package net.minecraft.client.gui;\npublic class FakeScreenExtractor {\n  public static final int FLAG_COOKING = 7;\n  public void drawWidget(int x, int y) {}\n}\n',
     );
     writeFileSync(join(root, 'build', 'moddev', 'artifacts', 'minecraft-patched-26.3.0.3-beta-sources.jar'), jarBytes);
+    const unpacked = join(root, 'build/tmp/mcsrc/net/minecraft/client/gui');
+    mkdirSync(unpacked, { recursive: true });
+    writeFileSync(join(unpacked, 'FakeScreenExtractor.java'), 'public class FakeScreenExtractor {\n public static final int FLAG_COOKING = 99;\n}');
 
     const map = buildRepoMap(root);
     assert.match(map, /Card\.svelte.*\$props \{ title, count \}: CardProps/);
@@ -1243,6 +1246,7 @@ test('buildRepoMap и lookupApi читают Svelte 5, локальные .d.ts 
     assert.match(lookupApi(root, { symbol: '$derived' }), /Встроенный примитив Svelte 5/);
     assert.match(lookupApi(root, { symbol: 'DemoConfig' }), /readonly endpoint: string/);
     assert.match(lookupApi(root, { symbol: 'FakeScreenExtractor', query: 'COOKING' }), /FLAG_COOKING = 7/);
+    assert.doesNotMatch(lookupApi(root, { symbol: 'net.minecraft.client.gui.FakeScreenExtractor' }), /FLAG_COOKING = 99/);
 });
 
 test('При сжатии сохраняются источник, код и начало длинной ошибки, в том числе на границе фрагмента', () => {

@@ -16,6 +16,10 @@ const rootDir = resolve(toolsDir, '../../..');
 
 const testFiles = [
     join(toolsDir, 'agent.test.mjs'),
+    join(toolsDir, 'knowledge.test.mjs'),
+    join(toolsDir, 'web.test.mjs'),
+    join(toolsDir, 'blender.test.mjs'),
+    join(toolsDir, 'workstation.test.mjs'),
     join(toolsDir, 'run.test.mjs'),
     join(toolsDir, 'agent-setup.test.mjs'),
     join(toolsDir, 'weights.test.mjs'),
@@ -24,6 +28,7 @@ const testFiles = [
     join(toolsDir, 'bench.test.mjs'),
     join(toolsDir, 'eval-tasks.test.mjs'),
     join(rootDir, 'local/bench/compare.test.mjs'),
+    join(rootDir, 'local/bench/exam.test.mjs'),
     join(rootDir, 'local/desktop/orca.test.mjs'),
 ].filter(existsSync);
 

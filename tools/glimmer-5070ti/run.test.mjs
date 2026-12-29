@@ -331,6 +331,14 @@ test('фиксированный бюджет стенда требует нез
     const bench = { sharedBench: true };
     assert.throws(() => preset('gsq256', paths, 512, bench));
     assert.throws(() => sharedBenchLimits('gsq256'));
+    const exam = sharedBenchLimits('glimmer', true);
+    const small = { ...initial, freeMiB: exam.vram, cudaFreeMiB: exam.vram, fitTargetMiB: 512, additionalMiB: 0 };
+    assert.equal(sharedBenchBudget(small, 'glimmer', true).fitTargetMiB, exam.vram - exam.device);
+    assert.throws(() => sharedBenchBudget(small, 'glimmer'));
+    assert.throws(() => sharedBenchLimits('gsq', true));
+    for (const key of ['freeMiB', 'ramFreeMiB', 'commitFreeMiB']) {
+        assert.throws(() => sharedBenchBudget({ ...small, [key]: small[key] - 1 }, 'glimmer', true));
+    }
     assert.throws(() => sharedBenchBudget(initial, 'glimmer'));
     const limits = sharedBenchLimits('glimmer');
     const enough = { ...memoryBudget('CUDA0: RTX 5070 Ti (16275 MiB, 15037 MiB free)', limits.vram, 512),

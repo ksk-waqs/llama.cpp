@@ -552,7 +552,7 @@ export async function gradeAttempt(item, dir, stats, rpcError) {
     return { passed: false, reason: 'RPC — нет завершённого ответа Pi, stopReason=' + stats.stopReason };
 }
 
-async function drivePiRpc(execution, model, baseUrl, prompt, thinking) {
+export async function drivePiRpc(execution, model, baseUrl, prompt, thinking) {
     const { stdin, stdout } = execution.child;
     let buffer = '', phase = 'get_available_models', failure;
     const matches = m => m?.provider === 'glimmer-local' && m.id === model && m.baseUrl === baseUrl;

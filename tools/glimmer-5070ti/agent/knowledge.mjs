@@ -3,6 +3,7 @@ import { closeSync, existsSync, fstatSync, openSync, readdirSync, readFileSync, 
 import { homedir } from 'node:os';
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { inflateRawSync } from 'node:zlib';
+import { goExecutable } from './checks.mjs';
 export const BINARY_ARTIFACT_EXTS = new Set([
     '.exe', '.dll', '.sys', '.ocx', '.cpl', '.efi', '.scr', '.drv',
     '.so', '.ko', '.elf', '.dylib', '.bundle',
@@ -117,12 +118,17 @@ const SVELTE5_BUILTIN_DOCS = Object.freeze({
 const stackCache = new Map();
 
 function safeReadText(path, maxBytes = 262144) {
+    let fd;
     try {
-        const st = statSync(path);
+        // На Windows отдельный stat по пути перед каждым чтением повторяет открытие файла.
+        fd = openSync(path, 'r');
+        const st = fstatSync(fd);
         if (!st.isFile() || st.size > maxBytes) return '';
-        return readFileSync(path, 'utf8').replace(/^\uFEFF/, '');
+        return readFileSync(fd, 'utf8').replace(/^\uFEFF/, '');
     } catch {
         return '';
+    } finally {
+        if (fd !== undefined) closeSync(fd);
     }
 }
 
@@ -159,8 +165,15 @@ export function detectProjectStack(cwd) {
     const cached = stackCache.get(key);
     if (cached && Date.now() - cached.at < 30000) return cached.value;
 
-    const has = name => existsSync(join(key, name));
-    const pkgRaw = safeReadText(join(key, 'package.json'));
+    // На Windows обход корня один раз дешевле десятков отдельных stat по путям.
+    let rootEntries;
+    try { rootEntries = readdirSync(key, { withFileTypes: true }); }
+    catch { rootEntries = []; }
+    const normalize = name => process.platform === 'win32' ? name.toLowerCase() : name;
+    const entries = new Set(rootEntries.map(entry => normalize(entry.name)));
+    const has = name => entries.has(normalize(name.split('/', 1)[0])) && (!name.includes('/') || existsSync(join(key, name)));
+    const read = (name, bytes) => has(name) ? safeReadText(join(key, name), bytes) : '';
+    const pkgRaw = read('package.json');
     let pkg = null;
     if (pkgRaw) {
         try { pkg = JSON.parse(pkgRaw); } catch {}
@@ -173,6 +186,8 @@ export function detectProjectStack(cwd) {
     const hasDep = name => Object.hasOwn(deps, name);
 
     const skillsHub = has('manifest.json') && has('skills.ps1') && has('link.ps1');
+    const designWorkspace = has('screens') && has('systems') && has('published.json') &&
+        (has('schemes') || has('prototypes'));
     const svelte = has('svelte.config.js') || has('svelte.config.ts') || has('svelte.config.mjs') ||
         hasDep('svelte') || hasDep('@sveltejs/kit');
     const react = hasDep('react') || hasDep('next');
@@ -182,31 +197,33 @@ export function detectProjectStack(cwd) {
         has('vite.config.js') || has('astro.config.mjs') || hasDep('vite') || hasDep('vue') || hasDep('astro'));
     const tsJs = Boolean(pkg || has('tsconfig.json') || has('jsconfig.json') || has('Glimmer.cmd'));
 
-    const gradleProps = parsePropsFile(safeReadText(join(key, 'gradle.properties'), 65536));
-    const gradleBuild = safeReadText(join(key, 'build.gradle'), 131072) || safeReadText(join(key, 'build.gradle.kts'), 131072);
+    const gradleProps = parsePropsFile(read('gradle.properties', 65536));
+    const gradleBuild = read('build.gradle', 131072) || read('build.gradle.kts', 131072);
     const java = Boolean(gradleBuild || has('pom.xml') || has('gradlew') || has('gradlew.bat'));
     const minecraft = Boolean(
         gradleProps.neo_version || gradleProps.minecraft_version || gradleProps.mod_id ||
         /(?:neoforged|moddevgradle|fabric-loom| curseforge|modrinth)/i.test(gradleBuild),
     );
 
-    const cargoToml = safeReadText(join(key, 'Cargo.toml'), 131072);
+    const cargoToml = read('Cargo.toml', 131072);
     const rust = Boolean(cargoToml);
-    const goMod = safeReadText(join(key, 'go.mod'), 65536);
+    const goMod = read('go.mod', 65536);
     const go = Boolean(goMod);
-    const python = has('pyproject.toml') || has('pytest.ini') || has('requirements.txt');
+    const blenderScripts = has('scripts/blender') || has('tools/blender');
+    const python = blenderScripts || has('pyproject.toml') || has('pytest.ini') || has('requirements.txt');
 
     const folderName = basename(key).toLowerCase();
+    const sceneGuide = has('docs/agent/scene3d.md');
     const blender3d = Boolean(
         /murava/i.test(folderName) || /murava/i.test(cargoToml) ||
-        hasDep('three') || hasDep('@threlte/core') || has('assets/models'),
+        hasDep('three') || hasDep('@threlte/core') || has('assets/models') ||
+        blenderScripts || sceneGuide || has('src/lib/scene3d') ||
+        // Учитываем пути проекта, а не любое упоминание Blender в общих правилах.
+        /\b(?:(?:scripts|tools)[\\/]blender|docs[\\/]agent[\\/]scene3d\.md|src[\\/]lib[\\/]scene3d)\b/i
+            .test(read('AGENTS.md')),
     );
 
-    let binaryArtifacts = false;
-    try {
-        const rootEntries = readdirSync(key, { withFileTypes: true }).slice(0, 80);
-        binaryArtifacts = rootEntries.some(entry => entry.isFile() && isBinaryArtifactPath(entry.name));
-    } catch {}
+    const binaryArtifacts = rootEntries.some(entry => entry.isFile() && isBinaryArtifactPath(entry.name));
 
     const labels = [];
     if (svelte) labels.push('Svelte 5');
@@ -222,12 +239,15 @@ export function detectProjectStack(cwd) {
     if (go) labels.push('Go');
     if (python) labels.push('Python');
     if (pocketbase) labels.push('PocketBase');
+    if (blender3d) labels.push('3D/Blender');
+    if (designWorkspace) labels.push('42s (экраны и дизайн-системы)');
+    if (skillsHub) labels.push('Каталог навыков');
 
-    const sourceRecognized = Boolean(svelte || web || tsJs || java || minecraft || rust || go || python);
+    const sourceRecognized = labels.length > 0;
     if (!sourceRecognized && binaryArtifacts) labels.push('Binary/RE');
     const recognized = Boolean(sourceRecognized || binaryArtifacts);
     const value = {
-        recognized, skillsHub, svelte, react, sonner, web, tsJs,
+        recognized, skillsHub, designWorkspace, sceneGuide, svelte, react, sonner, web, tsJs,
         java, minecraft, rust, go, python, pocketbase, blender3d, binaryArtifacts,
         neoVersion: gradleProps.neo_version || '',
         mcVersion: gradleProps.minecraft_version || '',
@@ -237,14 +257,68 @@ export function detectProjectStack(cwd) {
     return value;
 }
 
-export function filterSkillsForProject(skills, cwd) {
+// В проекте со сценами оставляем в начале контекста общий навык Blender и все
+// проектные инструкции. Узкие разделы нужны в ходе работы с соответствующей частью сцены.
+export function skillCatalog(available, cwd) {
+    const selected = filterSkillsForProject(available, cwd);
+    if (!cwd || !selected.some(s => s.name === 'scenario-blender-expert')) return { skills: selected };
+    const stack = detectProjectStack(cwd);
+    if (!stack.blender3d || stack.skillsHub) return { skills: selected };
+    const skills = selected.filter(s => !s.name.startsWith('scenario-blender-') || s.name === 'scenario-blender-expert' ||
+        (s.filePath && insideDir(cwd, s.filePath)));
+    return { skills, scenes: skills.length !== selected.length };
+}
+
+const sceneTopics = {
+    'uv-baking': /\buv\b|разв[её]ртк|запек|\bbak(?:e|ing)\b/,
+    'lighting-rendering': /освещени|свет сцены|поставь свет|рендер|\b(?:lighting|cycles|eevee)\b/,
+    'hard-surface': /(?:объ[её]мн|3d).{0,22}икон|фаск|тв[её]рдотельн|хард[ -]?с[еу]рфейс|hard[ -]?surface/,
+    export: /экспорт|выгруз.{0,24}(?:сцен|модел)|\b(?:export|glb|gltf|fbx)\b/,
+    'geometry-nodes': /geometry[ -]?nodes|геометрическ\p{L}* (?:нод|узл)/u,
+    'grease-pencil': /grease[ -]?pencil/,
+    'texturing-shading': /текстурир|материал\p{L}* (?:сцен|модел)|шейдер\p{L}* (?:blender|материал)|\b(?:pbr|shading|texturing)\b/u,
+    'previs-storyboard': /превиз|раскадровк|\b(?:previs|storyboard)\b/,
+    retopology: /ретополог|\bretopo/,
+    animation: /анимаци\p{L}* (?:сцен|модел|движен|персонаж)|ключев\p{L}* кадр|\b(?:keyframes?|animation)\b/u,
+    blockout: /блок[ -]?аут|\bblockout\b/,
+    rigging: /риггинг|скелет\p{L}* (?:модел|персонаж)|вес\p{L}* кост|\b(?:rig|rigging|armature)\b/u,
+    sculpting: /скульпт|\bsculpt/,
+    hair: /волос|прич[её]ск|шерст|\bhair\b/,
+};
+
+// Тематические подсказки дополняют конкретное сообщение, а не постоянную часть запроса.
+export function requestedSkills(skills, prompt, scenes = false) {
+    if (typeof prompt !== 'string' || !prompt) return [];
+    const text = prompt.toLowerCase();
+    const names = new Set(text.match(/[a-z\d]+(?:[-_][a-z\d]+)*/g));
+    const includes = (...terms) => terms.some(t => names.has(t));
+    const blender = includes('blender', 'bpy', 'glb', 'gltf') || /\.blend\b|блендер|(?:3d|3д)[ -]?(?:сцен|модел|фон|ассет)/.test(text);
+    const minecraft = includes('minecraft', 'neoforge', 'forge', 'moddevgradle') || /майнкрафт|неофордж/.test(text);
+    const svelte = includes('svelte', 'sveltekit');
+    const web = svelte || includes('react', 'css', 'html', 'ui') || /интерфейс|в[её]рстк|дизайн-систем/.test(text);
+    const topics = new Set();
+    if (blender || scenes) {
+        for (const [suffix, rule] of Object.entries(sceneTopics)) {
+            if (rule.test(text)) topics.add('scenario-blender-' + suffix);
+        }
+    }
+    return skills.filter(({ name }) => names.has(name) ||
+        (topics.size ? topics.has(name) : blender && name.startsWith('scenario-blender-')) ||
+        (minecraft && MC_SKILLS.has(name)) ||
+        (web && ['impeccable', 'avoid-ai-design', 'modern-web-guidance'].includes(name)) ||
+        (name === 'svelte-ui-craft' && svelte));
+}
+
+export function filterSkillsForProject(skills, cwd, prompt = '') {
     if (!Array.isArray(skills) || typeof cwd !== 'string' || !cwd) return skills;
     const stack = detectProjectStack(cwd);
     if (!stack.recognized || stack.skillsHub) return skills;
     const root = resolve(cwd);
+    const requested = prompt && new Set(requestedSkills(skills.filter(s => typeof s?.name === 'string'), prompt));
 
     return skills.filter(skill => {
         if (!skill || typeof skill.name !== 'string') return false;
+        if (requested && requested.has(skill)) return true;
         const name = skill.name;
         const filePath = typeof skill.filePath === 'string' ? skill.filePath : '';
         // Локальные навыки текущего репозитория (.agents/skills, .agents/hub-skills) всегда сохраняем.
@@ -256,7 +330,8 @@ export function filterSkillsForProject(skills, cwd) {
         }
         if (name === 'ask-sonner') return stack.sonner || stack.react;
         if (name === 'pocketbase') return stack.pocketbase || stack.go || stack.web || stack.svelte;
-        if (WEB_UI_SKILLS.has(name)) return stack.web || stack.svelte || stack.tsJs;
+        if (WEB_UI_SKILLS.has(name)) return stack.web || stack.tsJs ||
+            (stack.designWorkspace && !['svelte-ui-craft', 'chrome-extensions', 'modern-web-guidance'].includes(name));
         return true;
     });
 }
@@ -270,6 +345,7 @@ export function projectBrief(cwd, checks = []) {
     if (stack.labels.length) header.push('Стек репозитория: ' + stack.labels.join(', ') + '.');
     if (checks.length) header.push('Штатные проверки: ' + checks.join(', ') + '.');
     if (header.length) lines.push(header.join(' '));
+    if (stack.sceneGuide) lines.push('Для работы с 3D-сценами сначала прочти docs/agent/scene3d.md.');
     if (process.platform === 'win32') {
         lines.push('В Windows PowerShell 5.1 не используй `&&` — запускай команды проверки отдельно без пайпов (`|`) и перенаправления (`>`), чтобы подтвердить код выхода.');
     }
@@ -740,43 +816,118 @@ function escapeRegExp(value) {
     return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
-function extractDeclarationSnippet(raw, symbol, ext, maxLines = 30) {
-    const lines = raw.split(/\r?\n/);
-    const cleanSym = symbol.includes('.') ? symbol.split('.').at(-1) : symbol;
-    const esc = escapeRegExp(cleanSym);
-    const patterns = ext === '.rs'
-        ? [new RegExp(`^\\s*(?:pub(?:\\([^)]+\\))?\\s+)?(?:async\\s+|unsafe\\s+|const\\s+)*(?:struct|enum|trait|type|fn|const|mod)\\s+${esc}\\b`)]
-        : ext === '.java'
-            ? [
-                new RegExp(`^\\s*(?:public|protected)?\\s*(?:static\\s+|final\\s+|abstract\\s+)*(?:class|interface|enum|record)\\s+${esc}\\b`),
-                new RegExp(`\\b${esc}\\s*[=(]`),
-            ]
-            : [
-                new RegExp(`^\\s*(?:export\\s+)?(?:declare\\s+)?(?:default\\s+)?(?:abstract\\s+)?(?:async\\s+)?(?:interface|type|class|enum|function|const|namespace)\\s+${esc}\\b`),
-                new RegExp(`^\\s*(?:readonly\\s+)?${esc}\\??\\s*[:(]`),
-            ];
-
-    const hits = [];
-    for (const re of patterns) {
-        for (let i = 0; i < lines.length; i++) {
-            if (!re.test(lines[i])) continue;
-            let start = i;
-            while (start > 0 && /^\s*(?:\/\*\*|\*|\/\/\/|\/\/|#|@\[|#\[)/.test(lines[start - 1]) && i - start < 6) {
-                start--;
-            }
-            const end = Math.min(lines.length, i + maxLines);
-            hits.push({ line: i + 1, snippet: lines.slice(start, end).join('\n').trimEnd() });
-            if (hits.length >= 3) return hits;
-            i = Math.min(lines.length - 1, i + 6);
-        }
-        if (hits.length) break;
+function extractDeclarationSnippet(raw, symbol, ext, maxLines = 30, publicOnly = false) {
+    if (symbol.includes('::') && ext !== '.rs') return [];
+    if (ext === '.java' && symbol.includes('.')) {
+        const pkg = /^\s*package\s+([\w$.]+)\s*;/m.exec(raw)?.[1];
+        if (pkg && symbol.startsWith(pkg + '.')) symbol = symbol.slice(pkg.length + 1);
     }
-    return hits;
+    const path = symbol.split(/::|\./);
+    const owner = path.at(-2);
+    if (path.length > 2 || (owner && !raw.includes(owner))) return [];
+    const name = escapeRegExp(path.at(-1)) + '(?![\\w$])';
+    const scope = owner ? escapeRegExp(owner) : '';
+    // Вызов render(...) и поле объекта render: ... сами по себе не объявления API.
+    let pattern;
+    if (ext === '.rs') {
+        const visibility = publicOnly ? 'pub\\s+' : '(?:pub(?:\\([^)]+\\))?\\s+)?';
+        pattern = `${visibility}(?:async\\s+|unsafe\\s+|const\\s+)*(?:struct|enum|trait|type|fn|const|mod|static)\\s+${name}`;
+    } else if (ext === '.py') {
+        pattern = `(?:async\\s+)?(?:def|class)\\s+${name}`;
+    } else if (ext === '.go') {
+        pattern = owner ? `func\\s+\\((?:\\w+\\s+)?\\*?${scope}(?:\\[[^\\]]+\\])?\\)\\s+${name}`
+            : `(?:func\\s+(?:\\([^)]+\\)\\s*)?|(?:type|const|var)\\s+)${name}`;
+    } else if (ext === '.java' || ext === '.cs') {
+        pattern = `(?:(?:public|private|protected|internal)\\s+(?:(?:static|final|abstract|partial|async|sealed|readonly|override)\\s+)*[\\w$.<>?,\\[\\]]+|class|interface|enum|record|struct)\\s+${name}`;
+    } else {
+        pattern = owner ? `(?:(?:public|private|protected|readonly|static|async|get|set|export|function|declare|const)\\s+)*${name}\\??\\s*[:(<]`
+            : `(?:(?:export|declare|default|abstract|async)\\s+)*(?:interface|type|class|enum|function|const|namespace)\\s+${name}`;
+    }
+    const declaration = new RegExp(`^\\s*${pattern}`);
+    // Имя перед точкой или :: обязательно сверяем с контейнером. За его пределами
+    // одноимённый метод другого класса не считается совпадением.
+    const container = owner && ext !== '.go'
+        ? new RegExp(`^\\s*(?:(?:export|declare|default|public|private|protected|internal|static|final|abstract)\\s+)*(?:class|enum|interface|namespace|type|record|struct|impl(?:<[^>]*>)?)\\s+${scope}(?![\\w$])[^{};]*${ext === '.py' ? ':' : '\\{'}`)
+        : null;
+    let depth = 0;
+    let indent = 0;
+    let comment = false;
+    let exported = false;
+    const lines = raw.split(/\r?\n/);
+    const hits = [];
+    for (let i = 0; i < lines.length; i++) {
+        let line = lines[i];
+        // В JSDoc встречаются и примеры вызовов, и фигурные скобки вокруг URL.
+        if (ext !== '.py' && (comment || /^\s*\/\*/.test(line))) {
+            const end = line.indexOf('*/');
+            comment = end < 0;
+            if (comment) continue;
+            line = line.slice(end + 2);
+        }
+        if (container) {
+            const spaces = line.search(/\S/);
+            if (spaces < 0) continue;
+            if (ext === '.py' && spaces <= indent) depth = 0;
+            if (!depth) {
+                const open = container.exec(line);
+                if (!open) continue;
+                indent = spaces;
+                exported = /^\s*export\b/.test(line);
+                line = line.slice(open[0].length);
+                depth = 1;
+            }
+            const direct = depth === 1;
+            if (ext !== '.py') {
+                for (const c of line.replace(/\/\/.*|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'/g, '')) {
+                    if (c === '{') depth++;
+                    else if (c === '}' && --depth === 0) break;
+                }
+            }
+            if (!direct) continue;
+        }
+        if (!declaration.test(line)) continue;
+        let start = i;
+        while (start > 0 && /^\s*(?:\/\*\*|\*|\/\/\/|\/\/|#|@\[|#\[)/.test(lines[start - 1]) && i - start < 6) start--;
+        hits.push({ line: i + 1, exported: exported || /^\s*export\b/.test(line),
+            snippet: lines.slice(start, i + maxLines).join('\n').trimEnd() });
+        if (hits.length >= 3) break;
+    }
+    return hits.sort((a, b) => Number(b.exported) - Number(a.exported));
 }
 
-function summarizeJavaSource(raw, query = '') {
+// Одно явно названное поле или метод в поручении позволяет сузить выдачу по классу.
+// Уточнение метода сохраняет владельца. Для нескольких имён остаётся обзор класса.
+export function requestedField(text = '') {
+    const names = new Set(text.match(/\b[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+\b/g));
+    if (names.size) return names.size === 1 ? names.values().next().value : '';
+    const methods = new Set(text.match(/(?<![\w$])[A-Z][\w$]*\.(?!java\b)[a-z_$][\w$]*(?![\w$]|\.[\w$])/g));
+    return methods.size === 1 ? methods.values().next().value : '';
+}
+
+// Модель может передать метод в symbol, в query или оставить его в вопросе.
+// Сначала ищем точное имя внутри типа. Выдержка с начала большого класса
+// часто заканчивается задолго до нужного метода.
+function localDeclarations(raw, symbol, ext, query, hint) {
+    if (ext === '.java' && (query.trim() || hint)) {
+        const type = symbol.split('.').at(-1);
+        const filter = (query.trim() || hint).replace(/\(\s*\)$/, '');
+        const member = filter.split('.').at(-1);
+        if (/^[A-Z_$]/.test(type) && /^[\w$]+$/.test(member) &&
+                [member, type + '.' + member, symbol + '.' + member].includes(filter)) {
+            const matches = extractDeclarationSnippet(raw, symbol + '.' + member, ext, 26);
+            if (matches.length) return matches;
+        }
+    }
+    return extractDeclarationSnippet(raw, symbol, ext, 26);
+}
+
+function summarizeJavaSource(raw, query = '', hint = '') {
     const lines = raw.split(/\r?\n/);
-    const needle = query ? query.trim().toLowerCase() : '';
+    const header = /^(?:@\w+(?:\([^)]*\))?\s+)*(?:public|protected)\s+/;
+    const field = /^\s*(?:public|protected)\s+(?:(?:final|static|volatile|transient)\s+)*([\w$.]+(?:<[^;={}]+>)?(?:\[\])?)\s+([\w$]+)\s*(?:=|;)/;
+    const exact = query.trim() || hint;
+    const found = exact ? lines.findIndex(line => field.exec(line)?.[2] === exact) : -1;
+    const needle = query.trim().toLowerCase();
     const keep = [];
     for (let i = 0; i < lines.length; i++) {
         const line = lines[i];
@@ -786,11 +937,18 @@ function summarizeJavaSource(raw, query = '') {
             keep.push(trimmed);
             continue;
         }
-        const isHeader = /^(?:@\w+(?:\([^)]*\))?\s+)*(?:public|protected)\s+/.test(trimmed);
-        const matchesQuery = needle && trimmed.toLowerCase().includes(needle);
-        if (isHeader || matchesQuery) {
-            const clean = trimmed.replace(/\s*\{$/, ';').slice(0, 220);
+        const isHeader = header.test(trimmed);
+        const isType = isHeader && /\b(?:class|record|enum|interface)\s+[\w$]+/.test(trimmed);
+        const matchesQuery = found >= 0 ? i === found : trimmed.toLowerCase().includes(needle);
+        if (isType || (isHeader && matchesQuery)) {
+            const clean = trimmed.length > 240 ? trimmed.slice(0, 239) + '…' : trimmed;
             keep.push(`L${i + 1}: ${clean}`);
+            if (i === found) {
+                const [, type, name] = field.exec(trimmed);
+                const inner = /^[\w$.]+<([\w$.]+)>$/.exec(type)?.[1];
+                keep.push(`Поле ${name}. Тип ${type}.` + (inner ? ` Аргумент типа ${inner}.` : ''));
+                break;
+            }
             if (keep.length >= 45) break;
         }
     }
@@ -895,7 +1053,10 @@ function lookupNodeModulesDts(root, symbol, pkgFilter = '') {
     const uniquePkgs = [...new Set(candidates)].slice(0, 45);
     const results = [];
     for (const pkgName of uniquePkgs) {
-        const pkgDir = join(nm, ...pkgName.split('/'));
+        if (!/^(?:@[\w.-]+\/)?[\w-][\w.-]*(?:\/[\w-][\w.-]*)*$/.test(pkgName)) continue;
+        const parts = pkgName.split('/');
+        const pkgDir = join(nm, ...parts.splice(0, pkgName.startsWith('@') ? 2 : 1));
+        const sub = parts.join('/');
         let st;
         try { st = statSync(pkgDir); } catch { continue; }
         if (!st.isDirectory()) continue;
@@ -904,21 +1065,35 @@ function lookupNodeModulesDts(root, symbol, pkgFilter = '') {
         if (pjsonRaw) {
             try {
                 const pjson = JSON.parse(pjsonRaw);
-                const mainTypes = pjson.types || pjson.typings;
+                const entry = pjson.exports?.[sub ? './' + sub : '.'];
+                const mainTypes = (typeof entry === 'string' ? entry : entry?.types) ||
+                    (!sub && (pjson.types || pjson.typings));
                 if (typeof mainTypes === 'string') {
                     const resolved = resolve(pkgDir, mainTypes);
-                    if (existsSync(resolved)) dtsFiles.push(resolved);
+                    if (insideDir(pkgDir, resolved) && /\.d\.[cm]?ts$/i.test(resolved) && existsSync(resolved)) dtsFiles.push(resolved);
                 }
             } catch {}
         }
-        collectDtsFiles(pkgDir, dtsFiles);
+        if (!sub) collectDtsFiles(pkgDir, dtsFiles);
+        else if (!dtsFiles.length) {
+            dtsFiles.push(join(pkgDir, sub + '.d.ts'));
+            collectDtsFiles(join(pkgDir, sub), dtsFiles);
+        }
         for (const dts of [...new Set(dtsFiles)]) {
-            const raw = safeReadText(dts, 524288);
+            let raw = safeReadText(dts, 524288);
             if (!raw || !raw.includes(symbol.split('.').at(-1))) continue;
+            // Несколько подмодулей могут вести в одну таблицу типов через exports.types.
+            let offset = 0;
+            if (sub && /^[ \t]*declare module ['"]/m.test(raw)) {
+                const block = new RegExp(`^([ \\t]*)declare module ['"]${escapeRegExp(pkgName)}['"]\\s*\\{`, 'm').exec(raw);
+                if (!block) continue;
+                offset = raw.slice(0, block.index).split('\n').length - 1;
+                raw = raw.slice(block.index).split(new RegExp(`^${block[1]}\\}\\s*;?[ \\t]*$`, 'm'), 1)[0];
+            }
             const hits = extractDeclarationSnippet(raw, symbol, '.ts', 26);
             for (const hit of hits) {
                 const rel = relative(nm, dts).replaceAll('\\', '/');
-                results.push(`📦 node_modules/${rel}:L${hit.line}\n${hit.snippet}`);
+                results.push(`📦 node_modules/${rel}:L${offset + hit.line}\n${hit.snippet}`);
                 if (results.length >= 4) return results;
             }
         }
@@ -927,16 +1102,14 @@ function lookupNodeModulesDts(root, symbol, pkgFilter = '') {
 }
 
 function findModDevSourceJars(root, neoVersion) {
+    if (neoVersion && !/^\d[\w.+-]*$/.test(neoVersion)) return [];
     const jars = [];
     const artifactsDir = join(root, 'build', 'moddev', 'artifacts');
     if (existsSync(artifactsDir)) {
         try {
-            const names = readdirSync(artifactsDir).filter(n => /-sources\.jar$/i.test(n));
-            names.sort((a, b) => {
-                const aMatch = neoVersion && a.includes(neoVersion) ? 1 : 0;
-                const bMatch = neoVersion && b.includes(neoVersion) ? 1 : 0;
-                return bMatch - aMatch || b.localeCompare(a);
-            });
+            const names = readdirSync(artifactsDir).filter(n => /-sources\.jar$/i.test(n) &&
+                (!neoVersion || !/^(?:minecraft-patched|neoforge)-/i.test(n) || n.endsWith(`-${neoVersion}-sources.jar`)));
+            names.sort((a, b) => b.localeCompare(a, 'en', { numeric: true }));
             for (const name of names.slice(0, 2)) jars.push(join(artifactsDir, name));
         } catch {}
     }
@@ -944,9 +1117,7 @@ function findModDevSourceJars(root, neoVersion) {
         'caches', 'modules-2', 'files-2.1', 'net.neoforged', 'neoforge');
     if (existsSync(gradleBase)) {
         try {
-            const versions = neoVersion && existsSync(join(gradleBase, neoVersion))
-                ? [neoVersion]
-                : readdirSync(gradleBase).sort().reverse().slice(0, 2);
+            const versions = neoVersion ? [neoVersion] : readdirSync(gradleBase).sort().reverse().slice(0, 2);
             for (const ver of versions) {
                 const verDir = join(gradleBase, ver);
                 for (const hashDir of readdirSync(verDir)) {
@@ -964,37 +1135,43 @@ function findModDevSourceJars(root, neoVersion) {
     return jars;
 }
 
-function lookupMinecraftJava(root, symbol, query, neoVersion) {
-    const outerClass = symbol.split('.')[0];
-    const nested = symbol.includes('.') ? symbol.split('.').slice(1).join('.') : '';
-    const effectiveQuery = [nested, query].filter(Boolean).join(' ').trim();
-    const targetSuffix = `/${outerClass}.java`.toLowerCase();
+function lookupMinecraftJava(root, symbol, query, neoVersion, hint) {
+    const parts = symbol.split('.');
+    const index = parts.findIndex(name => /^[A-Z_$]/.test(name));
+    if (index < 0) return [];
+    const member = parts.slice(index + 1).join('.');
+    const target = parts.slice(0, index + 1).join('/') + '.java';
+    const matches = path => path === target || (!index && path.endsWith('/' + target));
     const results = [];
+    const add = (path, raw) => {
+        if (!raw) return;
+        if (member && !extractDeclarationSnippet(raw, symbol, '.java').length) return;
+        results.push(`☕ ${path}\n${summarizeJavaSource(raw, member || query, hint)}`);
+    };
 
+    // Распакованные каталоги build/tmp могут остаться от предыдущей версии мода.
+    const jars = findModDevSourceJars(root, neoVersion);
+    for (const jar of jars) {
+        const entries = readJarEntries(jar, matches, 2);
+        for (const entry of entries) {
+            add(`${basename(jar)}!/${entry.entryName}`, entry.text);
+            if (results.length >= 3) return results;
+        }
+    }
+    if (results.length) return results;
     for (const unpacked of [join(root, 'build', 'tmp', 'mcsrc'), join(root, 'build', 'tmp', 'neosrc')]) {
         if (!existsSync(unpacked)) continue;
         const files = [];
         walkCodeFiles(unpacked, unpacked, files, 25000);
         for (const f of files) {
-            if (f.replaceAll('\\', '/').toLowerCase().endsWith(targetSuffix)) {
-                const raw = safeReadText(f, 1048576);
-                if (raw) {
-                    const rel = relative(root, f).replaceAll('\\', '/');
-                    results.push(`☕ ${rel}\n${summarizeJavaSource(raw, effectiveQuery)}`);
-                }
+            if (matches(relative(unpacked, f).replaceAll('\\', '/'))) {
+                const path = relative(root, f).replaceAll('\\', '/');
+                add(path + (neoVersion ? ' (версия распакованного файла не подтверждена)' : ''), safeReadText(f, 1048576));
                 if (results.length >= 2) return results;
             }
         }
     }
 
-    const jars = findModDevSourceJars(root, neoVersion);
-    for (const jar of jars) {
-        const entries = readJarEntries(jar, name => name.toLowerCase().endsWith(targetSuffix), 2);
-        for (const entry of entries) {
-            results.push(`☕ ${basename(jar)}!/${entry.entryName}\n${summarizeJavaSource(entry.text, effectiveQuery)}`);
-            if (results.length >= 3) return results;
-        }
-    }
     return results;
 }
 
@@ -1118,8 +1295,8 @@ function lookupRustCargo(root, symbol, pkgFilter = '') {
             walkCodeFiles(join(cdir, 'src'), cdir, files, 400);
             for (const rsFile of files) {
                 const raw = safeReadText(rsFile, 524288);
-                if (!raw || !raw.includes(symbol)) continue;
-                const hits = extractDeclarationSnippet(raw, symbol, '.rs', 26);
+                if (!raw || !raw.includes(symbol.split(/::|\./).at(-1))) continue;
+                const hits = extractDeclarationSnippet(raw, symbol, '.rs', 26, true);
                 for (const hit of hits) {
                     const rel = relative(cdir, rsFile).replaceAll('\\', '/');
                     const note = lock ? '' : ' (нет Cargo.lock, версия из локального кэша)';
@@ -1132,59 +1309,132 @@ function lookupRustCargo(root, symbol, pkgFilter = '') {
     return results;
 }
 
-export function lookupApi(cwd, { symbol = '', package: pkg = '', query = '' } = {}) {
+// Прямое чтение обычных объявлений stdlib обходится без запуска go doc на каждый поиск.
+// Файлы с платформенными ограничениями оставляем инструментам выбранной SDK.
+function goStandardSource(tool, pkg, member) {
+    if (!isAbsolute(tool) || !/^[a-z0-9]+(?:\/[a-z0-9]+)*$/.test(pkg) || !/^[A-Z]/.test(member)) return;
+    const sdk = dirname(dirname(tool));
+    const dir = join(sdk, 'src', pkg);
+    if (!existsSync(dir)) return;
+    for (const file of readdirSync(dir)) {
+        if (!/^[a-z0-9]+\.go$/.test(file)) continue;
+        const raw = safeReadText(join(dir, file), 524288);
+        if (!raw.includes(member.split('.').at(-1)) || /^\/\/go:build/m.test(raw)) continue;
+        const [hit] = extractDeclarationSnippet(raw, member, '.go', 18);
+        if (hit) return `🐹 ${basename(sdk)}/src/${pkg}/${file}:L${hit.line}\n${hit.snippet}`;
+    }
+}
+
+export function lookupApi(cwd, { symbol = '', package: pkg = '', query = '' } = {}, fieldHint = '') {
     if (typeof cwd !== 'string' || !cwd) throw Error('Не задан рабочий каталог проекта.');
-    const sym = typeof symbol === 'string' ? symbol.trim() : '';
+    let sym = typeof symbol === 'string' ? symbol.trim().replace(/\(\s*\)$/, '') : '';
     if (!sym) throw Error('Укажи имя типа, класса, функции или руны в поле symbol.');
+    if (typeof query !== 'string' || query.length > 256) throw Error('Слишком длинный или некорректный фильтр query.');
+    if (typeof pkg !== 'string' || pkg.length > 256 || (pkg && !/^@?\w[\w.-]*(?:\/[\w-][\w.-]*)*$/.test(pkg))) {
+        throw Error('В поле package укажи имя пакета без путей к файлам.');
+    }
+    if (sym.length > 256 || !/^@?[\p{L}_$][\p{L}\p{N}_$]*(?:(?:\.|::)[\p{L}_$][\p{L}\p{N}_$]*)*$/u.test(sym)) {
+        throw Error('В поле symbol укажи имя типа или метода без аргументов.');
+    }
+    // bpy существует внутри запущенного Blender. Не запускаем его при поиске по исходникам.
+    if (/^bpy(?:\.|$)/.test(sym) || /^bpy(?:\.|$)/.test(pkg)) {
+        const target = /^bpy(?:\.|$)/.test(sym) ? sym : `${pkg}.${sym}`;
+        return `Для ${target} нужна версия Blender из текущей сессии. Вызови инструмент blender ${JSON.stringify({ action: 'api', symbol: target })}.`;
+    }
     const root = resolve(cwd);
     const stack = detectProjectStack(root);
+    const rustPath = sym.includes('::');
+    const crate = stack.rust && /^([a-z]\w*)::(.+)$/.exec(sym);
+    if (crate && !['crate', 'super', 'self'].includes(crate[1]) && (!pkg || pkg.replaceAll('-', '_') === crate[1])) {
+        pkg ||= crate[1];
+        sym = crate[2];
+    }
     const sections = [];
+    const javaPackage = !rustPath && pkg && (stack.java || stack.minecraft) && /^[\w$]+(?:\.[\w$]+)*$/.test(pkg);
+    const javaSymbol = javaPackage && sym !== pkg && !sym.startsWith(pkg + '.') ? pkg + '.' + sym : sym;
+    let javaResults;
+    const java = () => javaResults ??= lookupMinecraftJava(root, javaSymbol, query, stack.neoVersion, fieldHint);
 
     const builtinKey = sym.toLowerCase();
-    if (Object.hasOwn(SVELTE5_BUILTIN_DOCS, builtinKey)) {
+    if ((!pkg || pkg === 'svelte') && Object.hasOwn(SVELTE5_BUILTIN_DOCS, builtinKey) &&
+        (builtinKey !== 'snippet' || stack.svelte || pkg === 'svelte')) {
         sections.push(`⚡ Встроенный примитив Svelte 5 (${sym})\n${SVELTE5_BUILTIN_DOCS[builtinKey]}`);
+        if (builtinKey !== 'snippet') return sections[0];
+        pkg = 'svelte';
     }
+    if (!pkg && stack.svelte && /^\$(?:state|effect|props|derived|inspect)\./.test(sym)) pkg = 'svelte';
 
-    // 1. Поиск объявления в исходниках самого репозитория.
-    if (!pkg) {
+    // Отдаём точные локальные объявления раньше зависимостей. Для перегруженных
+    // имён из пакета пользователь может уточнить package. Файлы тестов идут последними.
+    if (!rustPath && stack.minecraft && /^net\.(?:minecraft|neoforged)\./.test(javaSymbol) && java().length) {
+        return java().join('\n\n───\n\n');
+    }
+    // Поле package уточняет и локальное объявление Java. Не подменяем
+    // запрошенный пакет одноимённым классом из другого модуля.
+    const localPackage = javaPackage && /(?:^|\.)[A-Z_$][\w$]*(?:\.[\w$]+)?$/.test(javaSymbol);
+    if (!pkg || localPackage) {
         const repoFiles = [];
-        walkCodeFiles(root, root, repoFiles, 800);
-        const cleanSym = sym.split('.').at(-1);
-        for (const full of repoFiles) {
-            const raw = safeReadText(full, 393216);
-            if (!raw || !raw.includes(cleanSym)) continue;
+        walkCodeFiles(root, root, repoFiles, 2000);
+        // Сначала проверяем класс из точной версии JAR, если его нет среди файлов мода.
+        const type = stack.minecraft && /^([A-Z][\w$]*)(?:\.[\w$]+)?$/.exec(sym)?.[1];
+        if (type && !repoFiles.some(f => basename(f) === type + '.java') && java().length) {
+            return java().join('\n\n───\n\n');
+        }
+        const lookup = localPackage ? javaSymbol : sym;
+        const names = lookup.split(/::|\./);
+        const cleanSym = names.at(-1);
+        const owner = names.at(-2);
+        const targets = new Set([cleanSym, owner].filter(Boolean).map(s => s.toLowerCase()));
+        const files = repoFiles.map(full => {
+            const rel = relative(root, full).replaceAll('\\', '/');
             const ext = extname(full).toLowerCase();
-            const hits = extractDeclarationSnippet(raw, sym, ext, 26);
+            const score = filePriority(rel) + (targets.has(basename(full, ext).toLowerCase()) ? 40 : 0);
+            return { full, rel, ext, score };
+        }).sort((a, b) => b.score - a.score);
+        for (const { full, rel, ext } of files) {
+            if ((sym.includes('::') && ext !== '.rs') || ((localPackage || names.length > 2) && ext !== '.java')) continue;
+            const raw = safeReadText(full, 393216);
+            if (!raw || !raw.includes(cleanSym) || (owner && !raw.includes(owner))) continue;
+            if (localPackage) {
+                const current = /^\s*package\s+([\w$.]+)\s*;/m.exec(raw)?.[1];
+                if (!current || !lookup.startsWith(current + '.')) continue;
+            }
+            const hits = localDeclarations(raw, lookup, ext, query, fieldHint);
             for (const hit of hits) {
-                const rel = relative(root, full).replaceAll('\\', '/');
                 sections.push(`📄 ${rel}:L${hit.line}\n${hit.snippet}`);
                 if (sections.length >= 3) break;
             }
-            if (sections.length >= 3) break;
+            if (sections.length) break;
         }
+        if (sections.length) return sections.join('\n\n───\n\n');
     }
 
     // 2. Установленные пакеты node_modules (*.d.ts).
-    if (sections.length < 4 && (stack.tsJs || stack.web || stack.svelte || existsSync(join(root, 'node_modules')))) {
+    if (!rustPath && (stack.tsJs || stack.web || existsSync(join(root, 'node_modules')))) {
         sections.push(...lookupNodeModulesDts(root, sym, pkg));
     }
 
     // 3. Локальные *-sources.jar Minecraft и NeoForge (ModDevGradle / кэш Gradle).
-    if (sections.length < 4 && (stack.minecraft || stack.java)) {
-        sections.push(...lookupMinecraftJava(root, sym, query, stack.neoVersion));
+    if (!sections.length && !rustPath && (stack.minecraft || stack.java)) {
+        sections.push(...java());
     }
 
     // 4. Крейты Rust из ~/.cargo/registry/src по версиям из Cargo.lock.
-    if (sections.length < 4 && stack.rust) {
+    if (!sections.length && stack.rust) {
         sections.push(...lookupRustCargo(root, sym, pkg));
     }
 
     // 5. Документация Go-пакетов через локальный `go doc`.
-    if (sections.length < 4 && stack.go) {
+    if (!sections.length && !rustPath && stack.go) {
         try {
-            const target = pkg ? `${pkg}.${sym}` : sym;
-            const out = execFileSync('go', ['doc', target], {
+            const tool = goExecutable(root);
+            const member = pkg && sym.startsWith(basename(pkg) + '.') ? sym.slice(basename(pkg).length + 1) : sym;
+            const source = goStandardSource(tool, pkg, member);
+            if (source) return source;
+            const target = pkg ? `${pkg}.${member}` : member;
+            const out = execFileSync(tool, ['doc', '-c', ...[pkg, member].filter(Boolean)], {
                 cwd: root, timeout: 1500, windowsHide: true, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'],
+                env: { ...process.env, GOPROXY: 'off', GOTOOLCHAIN: 'local' },
             }).trim();
             if (out) sections.push(`🐹 go doc ${target}\n${out.slice(0, 2400)}`);
         } catch {}

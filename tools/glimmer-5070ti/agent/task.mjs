@@ -10,7 +10,7 @@ const noRun = /(?:(?:не (?:запускай|выполняй|прогоняй)
 const question = /^(?:как |что |почему |зачем |расскажи|объясни|переведи|напиши (?:пример|текст|письмо)|how |what |explain )/iu;
 const follow = /^(?:продолж[аи]|доделай|повтори|теперь |ещ[её] |заодно |вернись |да[,.! ]|исправь это|continue|resume|try again|also )/iu;
 
-const explorer = name => ['read', 'ls', 'find', 'grep', 'glob', 'repo_map', 'api_lookup'].includes(name);
+const explorer = name => ['read', 'ls', 'find', 'grep', 'glob', 'repo_map', 'api_lookup', 'web_search', 'web_read'].includes(name);
 export const type = 'glimmer.task.v1';
 export const repair = 'glimmer.recheck.v1';
 export const textOf = message => typeof message?.content === 'string' ? message.content :
@@ -44,6 +44,82 @@ function requestedChecks(intent) {
     };
 }
 
+// Упоминание сети в тексте для редактуры не даёт разрешения отправить запрос.
+export function webIntent(text = '') {
+    if (/(?:без (?:доступа [кв] )?(?:интернета|сети|веб[- ]?поиска|поиска в сети)|только (?:локально|офлайн)|(?:^|\s)офлайн|не (?:ищи|отправляй|заходи|передавай|используй|выходи|обращайся|подключайся)[^.,!?\n]{0,45}(?:интернет|сеть|сети|наружу|веб|web_)|offline|no network|do not (?:browse|search online))/iu.test(text)) return 'deny';
+    if (/^(?:переведи|отредактируй|объясни|как |что |translate|explain)/iu.test(text.trim())) return 'ask';
+    return /(?:найди|поищи|посмотри|проверь|сверь|прочти|открой|используй)[^.!?\n]{0,90}(?:в интернете|в сети|в вебе|через поиск|веб[- ]?поиск|web_search|web_read)|погугли|search (?:online|the web)/iu.test(text) ? 'allow' : 'ask';
+}
+
+const visualChange = /(?:сверстай|перерисуй|измени|сделай|создай|обнови|переделай|поправь|оформи|нарисуй|добавь|убери|сократи|редизайн)[^.!?\n]{0,70}(?:внешний вид|интерфейс|дизайн|в[её]рстк|иконк|макет|палитр|анимаци|оформлени|шрифт|скруглени|отступы|визуал|стили кноп|объ[её]мн\p{L}+ кноп)|сверстай (?:панель|форму|экран|кнопку|страницу|компонент)/iu;
+const sceneChange = /(?:создай|сделай|собери|построй|измени|смоделируй|добавь|переставь)[^.!?\n]{0,90}(?:в blender|в блендере)|(?:в blender|в блендере)[^.!?\n]{0,50}(?:создай|сделай|собери|построй|измени|смоделируй|добавь|переставь)/iu;
+const onlyCapture = /(?:сделай|создай) (?:мне )?(?:снимок|скриншот|кадр|рендер)|(?:take|make) a screenshot/giu;
+
+function requestedProof(body, sceneEdit) {
+    const needs = new Set();
+    const search = webIntent(body) === 'allow';
+    if (sceneEdit) needs.add('sceneEdit');
+    const skipVisual = /(?:без (?:снимк|скриншот|визуальной проверки|запуска)|не (?:делай|снимай|показывай|проверяй|запускай) (?:сним|скрин|визуально|браузер|blender)|только код|no screenshots?)/iu.test(body);
+    if (!skipVisual && sceneEdit) needs.add('blender');
+    else if (!skipVisual && visualChange.test(body) && !noEdit.test(body)) needs.add('visual');
+    for (const part of body.split(/[!?\n;]|[.,]\s+/u)) {
+        if (/(?:^|\s)(?:не (?:\S+ )?(?:проверяй|смотри|показывай|открывай|запускай|ищи|используй|делай|надо|нужно)|без (?:поиска|браузера|интернета|запуска|скриншот|снимк)|do not |don't |without )/iu.test(part)) continue;
+        if (search && webIntent(part) === 'allow') needs.add('web');
+        if (skipVisual || !/(?:проверь|посмотри|покажи|сверь|открой|(?:сделай|создай) (?:мне )?(?:снимок|скриншот|кадр|рендер)|сними|найди|поищи|погугли|загляни|check|inspect|verify|search|look up|capture|take a screenshot)/iu.test(part)) continue;
+        if (/(?:через look|blender.{0,35}(?:кадр|рендер|look)|(?:рендер|кадр).{0,35}blender)/iu.test(part)) needs.add('blender');
+        else if (/(?:скриншот|сним[оа]к|визуально|screenshot)/iu.test(part)) needs.add('visual');
+        else if (/(?:в браузере|in (?:the )?browser)/iu.test(part)) needs.add('browser');
+        if (/(?:окн[аое].{0,32}windows|windows.{0,32}окн[аое]|windows window)/iu.test(part)) needs.add('windows');
+    }
+    return [...needs];
+}
+
+const proofIssues = {
+    sceneEdit: 'нет подтверждённого действия для изменения сцены Blender. Проверь свой сеанс',
+    web: 'нет найденного веб-источника. Сверь публичный источник через web_search или web_read',
+    browser: 'нет результата просмотра страницы. Проверь её через browser',
+    windows: 'нет наблюдения нужного окна. Получи его состояние через windows',
+    visual: 'нет снимка после последней правки. Посмотри актуальный кадр через browser, windows или read',
+    blender: 'нет кадра Blender после последней правки. Проверь сцену через blender с действием look',
+};
+
+function recordProof(task, cwd, name, input, result) {
+    if (!task.target.proof?.length) return;
+    const proof = task.proof ??= {};
+    if (name === 'blender' && input.newTask) {
+        delete proof.sceneEdit;
+        delete proof.blender;
+        delete proof.visual;
+    }
+    if (['browser', 'windows', 'blender'].includes(name) &&
+        ['open', 'fill', 'click', 'set', 'scroll', 'viewport', 'execute'].includes(input.action)) {
+        delete proof.visual;
+        delete proof[name];
+    }
+    const parts = Array.isArray(result?.content) ? result.content : [];
+    if ((name === 'web_search' || name === 'web_read') && parts.some(p => p.type === 'text' && /https:\/\/\S+/.test(p.text))) {
+        proof.web = true;
+    }
+    const image = parts.some(p => p.type === 'image' && p.data?.length > 0 && p.mimeType?.startsWith('image/'));
+    const state = image || parts.some(p => p.type === 'text' && p.text?.trim());
+    const sceneEdit = name === 'blender' && input.action === 'execute';
+    if (!state && !sceneEdit) return;
+    const mark = { tree: currentTree(task, cwd), edits: task.edits, version: task.revision };
+    if (sceneEdit) proof.sceneEdit = true;
+    if (image && name === 'read' && task.lastEditAt !== undefined) {
+        // Повторное чтение старого референса после edit не подтверждает новый рендер.
+        if (typeof input.path !== 'string') return;
+        try {
+            const source = statSync(resolve(cwd, input.path));
+            if (!source.isFile() || source.mtimeMs < task.lastEditAt) return;
+        } catch { return; }
+    }
+    if (image && ['read', 'browser', 'windows', 'blender'].includes(name)) proof.visual = mark;
+    if (name === 'blender' && input.action === 'look' && image) proof.blender = mark;
+    if (name === 'windows' && input.action === 'state') proof.windows = mark;
+    if (name === 'browser' && ['open', 'snapshot', 'screenshot'].includes(input.action)) proof.browser = mark;
+}
+
 // Требования к инструментам относятся к поручению, а не к цитате
 // для редактуры, вопросу или прямо исключённому действию.
 function plan(raw) {
@@ -62,14 +138,17 @@ function plan(raw) {
         .join('\n');
     const commands = requestedCommands(prompt);
     const intent = commands.reduce((text, cmd) => text.replaceAll(cmd, ' '), prompt);
-    const editIntent = intent.replace(/\b(?:before|after|during|run|verify|check) (?:the )?build\b/giu, '');
-    const change = !ordinary && !readonly && editRequest.test(editIntent);
+    const editIntent = intent.replace(/\b(?:before|after|during|run|verify|check) (?:the )?build\b/giu, '').replace(onlyCapture, '');
+    const sceneEdit = !ordinary && !readonly && sceneChange.test(editIntent) && !/(?:скрипт|файл|код|аддон|плагин|\.py\b)/iu.test(editIntent);
+    const change = !ordinary && !readonly && !sceneEdit && (editRequest.test(editIntent) || visualChange.test(editIntent));
     const explicitRun = checkRequest.test(prompt) || (commands.length > 0 && /выполни|проверь/iu.test(prompt));
     const skip = noRun.test(raw) && !explicitRun;
     const run = !ordinary && !skip && (explicitRun || (change && commands.length > 0));
     const checks = requestedChecks(intent);
+    const proof = ordinary ? [] : requestedProof(body, sceneEdit);
     return {
         readonly, change, skip, run,
+        ...(proof.length && { proof }),
         diff: !ordinary && /(?:покажи|сверь|выполни|проверь|посмотри|show|review) (?:итоговый )?[\x60«]?(?:git )?(?:diff|дифф)(?![\p{L}-])/iu.test(prompt),
         addTests: change && /(?:добавь|допиши|напиши|создай|add) (?:(?!и |запусти|прогони|run )[\p{L}\d-]+ ){0,5}(?:тест|регрессионн|tests?)/iu.test(intent),
         commands: run ? commands : [],
@@ -91,6 +170,7 @@ export function begin(message, previous, steering = false, options = {}) {
     };
     if (resume && !coordinator) {
         const old = previous.target;
+        delete task.denied;
         target.readonly ||= old.readonly && !target.change;
         target.change ||= old.change && !target.readonly;
         if (target.run) {
@@ -104,6 +184,7 @@ export function begin(message, previous, steering = false, options = {}) {
         target.addTests ||= old.addTests;
         target.tests ||= old.tests;
         target.build ||= old.build;
+        if (old.proof) target.proof = [...new Set([...old.proof, ...(target.proof ?? [])])];
         if (!target.skip) target.commands = [...new Set([...old.commands, ...target.commands])];
         task.attempts = 0;
         task.failures = 0;
@@ -185,7 +266,13 @@ function trackCall(task, name, input, key, failedCall) {
 }
 
 export function record(task, cwd, event, prior = {}) {
-    const { toolName: name, input = {}, isError, structuredContent } = event;
+    const { toolName: name, input = {}, structuredContent } = event;
+    const isError = event.isError || event.result?.isError;
+    if (!isError) recordProof(task, cwd, name, input, event.result);
+    else if (['browser', 'windows', 'blender', 'web_read', 'web_search'].includes(name) &&
+        /(?:действие не подтверждено|не подтвердил выполнение|запрос не подтверждён|пользователь запретил сеть)/iu.test(textOf(event.result))) {
+        task.denied = name;
+    }
     const path = typeof input.path === 'string' ? input.path : '';
     const commands = script(name) ? commandList(input.command) : [];
     const key = commands.length === 1 ? commands[0].key : path ? normalize(path) : name;
@@ -264,6 +351,7 @@ export function record(task, cwd, event, prior = {}) {
         task.changed = true;
         task.edits++;
         task.revision++;
+        if (task.target.proof?.length) task.lastEditAt = Date.now();
         trackCall(task, name, input, key, false);
     } else if (script(name) && !inspection(input.command)) {
         const nonZero = Number.isSafeInteger(structuredContent?.exit_code) && structuredContent.exit_code !== 0;
@@ -312,12 +400,19 @@ export function requirements(task, cwd) {
     else if ((target.run || target.change) && !task.actions) issue = 'нет выполненных действий';
     else if (task.errors.length && !checks.some(valid)) issue = 'есть неустранённая ошибка инструмента ' + task.errors.at(-1).kind;
     if (issue) return { issue, stop: !!(red && (target.readonly || target.skip)) };
+    for (const key of target.proof ?? []) {
+        const mark = task.proof?.[key];
+        if (!mark || (mark !== true && (mark.edits !== task.edits || mark.version !== task.revision || !tree || mark.tree !== tree))) {
+            return { issue: proofIssues[key] };
+        }
+    }
     return {};
 }
 
 export function repairPrompt(task, cwd, issue = '') {
     const bounds = task.target.readonly ? ' Файлы проекта не изменяй.' : '';
     const blocked = ' Если есть препятствие, укажи его и что осталось сделать. Соблюдай исходные ограничения.';
+    if (Object.values(proofIssues).includes(issue)) return issue + '.' + bounds + blocked;
     if (/нет успешного запуска на текущих файлах|проверка устарела|нет проверки актуальной версии/iu.test(issue)) {
         const commands = task.target.commands ?? [];
         const choices = commands.length ? commands : discoverChecks(cwd);
@@ -334,7 +429,8 @@ export function repairPrompt(task, cwd, issue = '') {
 
 export function reviewing(task) {
     if (!task || task.noTools) return false;
-    return Boolean(task.target.change || task.target.run || task.target.diff || task.changed || task.checks.length || task.errors.length);
+    return Boolean(task.target.change || task.target.run || task.target.diff || task.target.proof?.length ||
+        task.changed || task.checks.length || task.errors.length);
 }
 
 export function decide(task, cwd, answer) {
@@ -359,6 +455,8 @@ export function decide(task, cwd, answer) {
         }
         return { outcome: 'pass' };
     }
+    // Отказ пользователя нельзя превращать в автоматическую просьбу повторить то же действие.
+    if (task.denied) return { outcome: 'blocked', issue: 'действие ' + task.denied + ' не подтверждено' };
     const listBailout = task.target.change && !task.changed && !stop &&
         /(?:подтверди(?:те)?[, ]+(?:какие|список|что|и я)|какие из них (?:исправ|чин|прав|трога)|жд[уём] подтверждени|приступ(?:ить|лю) к (?:исправлени|правк|реализаци) после|(?:вот|собрал|наш[её]л) список[^.!?\n]{0,80}(?:подтверд|выбер|укажи)|which (?:ones?|tests?|issues?) (?:should I|to) fix|confirm (?:the list|which)|shall I proceed with fixing)/iu.test(answer);
     if (listBailout) {
