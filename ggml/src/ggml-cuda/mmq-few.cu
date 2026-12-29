@@ -40,6 +40,8 @@ static constexpr __host__ __device__ int mmq_few_unit_size(const ggml_type type)
         case GGML_TYPE_Q4_K:    return mmq_few_unit_size_of<GGML_TYPE_Q4_K>();
         case GGML_TYPE_Q5_K:    return mmq_few_unit_size_of<GGML_TYPE_Q5_K>();
         case GGML_TYPE_Q6_K:    return mmq_few_unit_size_of<GGML_TYPE_Q6_K>();
+        case GGML_TYPE_IQ3_XXS: return mmq_few_unit_size_of<GGML_TYPE_IQ3_XXS>();
+        case GGML_TYPE_IQ2_S:   return mmq_few_unit_size_of<GGML_TYPE_IQ2_S>();
         case GGML_TYPE_IQ3_S:   return mmq_few_unit_size_of<GGML_TYPE_IQ3_S>();
         case GGML_TYPE_IQ4_NL:  return mmq_few_unit_size_of<GGML_TYPE_IQ4_NL>();
         case GGML_TYPE_IQ4_XS:  return mmq_few_unit_size_of<GGML_TYPE_IQ4_XS>();
@@ -95,6 +97,7 @@ static constexpr __host__ __device__ int mmq_few_nbytes_shared(const ggml_type t
 // With Q6_K and Q8_0 two CUDA blocks with 32-row tiles would not fit into an SM.
 static constexpr __host__ __device__ bool mmq_few_tall_supported(const ggml_type type) {
     return type == GGML_TYPE_Q3_K || type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K ||
+           type == GGML_TYPE_IQ3_XXS || type == GGML_TYPE_IQ2_S ||
            type == GGML_TYPE_IQ3_S || type == GGML_TYPE_IQ4_NL || type == GGML_TYPE_IQ4_XS ||
            type == GGML_TYPE_MXFP4 || type == GGML_TYPE_NVFP4;
 }
@@ -102,7 +105,8 @@ static constexpr __host__ __device__ bool mmq_few_tall_supported(const ggml_type
 // The MUL_MAT_ID src1 quantizer keeps the natural value order, the NVFP4 decoder needs the nvfp4 order (see quantize_mmq_few_q8_1).
 // F8_E4M3 needs FP16 src1, which has no MUL_MAT_ID quantizer.
 static constexpr __host__ __device__ bool mmq_few_id_supported(const ggml_type type) {
-    return type != GGML_TYPE_NVFP4 && type != GGML_TYPE_F8_E4M3;
+    return type != GGML_TYPE_NVFP4 && type != GGML_TYPE_F8_E4M3 &&
+           type != GGML_TYPE_IQ3_XXS && type != GGML_TYPE_IQ2_S;
 }
 
 // MUL_MAT_ID with fewer than 2 units of 256 values per warp: the warps split the rows, each warp has its own 16 rows.
@@ -499,6 +503,57 @@ static __device__ __forceinline__ void mmq_few_vec_dot_q8_0_iq4_nl(const char * 
     }
 }
 
+// В проверке DFlash четыре потока собирают по четыре значения из каждой половины блока.
+// Сохраняем исходные знаки и масштабы, повторно используем веса для обеих групп из восьми столбцов.
+template <ggml_type type, int ncg>
+static __device__ __forceinline__ void mmq_few_vec_dot_glimmer(const char * const (&x)[2], const mmq_few_y_frag (&yf)[ncg], float (&sum)[ncg][4]) {
+    const int t = threadIdx.x % 4;
+    float d[2];
+#pragma unroll
+    for (int r = 0; r < 2; ++r) {
+        if constexpr (type == GGML_TYPE_IQ3_XXS) {
+            d[r] = __half2float(((const block_iq3_xxs *) x[r])->d) * 0.25f;
+        } else {
+            d[r] = __half2float(((const block_iq2_s *) x[r])->d) * 0.125f;
+        }
+    }
+    float sum_d[ncg][4] = {{0.0f}};
+#pragma unroll
+    for (int s = 0; s < 8; ++s) {
+        int q[2][2], scale[2][2];
+#pragma unroll
+        for (int r = 0; r < 2; ++r) {
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                const int j = 4*h + t;
+                int grid, signs;
+                if constexpr (type == GGML_TYPE_IQ3_XXS) {
+                    const auto * b = (const block_iq3_xxs *) x[r];
+                    const uint32_t aux = get_int_b2(b->qs, QK_K/16 + s);
+                    grid = iq3xxs_grid[b->qs[8*s+j]];
+                    signs = unpack_ksigns(aux >> (7*(j/2))) >> (4*(j%2));
+                    scale[h][r] = 1 + 2*(aux >> 28);
+                } else {
+                    const auto * b = (const block_iq2_s *) x[r];
+                    const int k = j/2;
+                    const int idx = b->qs[4*s+k] | (((b->qh[s] >> (2*k)) & 3) << 8);
+                    grid = ((const int *)(iq2s_grid + idx))[j%2];
+                    signs = b->qs[QK_K/8 + 4*s+k] >> (4*(j%2));
+                    scale[h][r] = 1 + 2*((b->scales[s] >> (4*h)) & 15);
+                }
+                const int mask = __vcmpne4(((signs & 3) << 7) | ((signs & 12) << 21), 0);
+                q[h][r] = __vsub4(grid ^ mask, mask);
+            }
+        }
+        if constexpr (type == GGML_TYPE_IQ3_XXS) {
+            mmq_few_mma_add<type>(q[0], q[1], scale[0], yf, s, sum_d);
+        } else {
+            mmq_few_mma_k16_add<type>(q[0], q[1], scale[0], scale[1], yf, s, sum_d);
+        }
+    }
+    mmq_few_add_scaled(sum, d, sum_d);
+}
+
 template <int ncg>
 static __device__ __forceinline__ void mmq_few_vec_dot_iq3_s(const char * const (&x)[2], const mmq_few_y_frag (&yf)[ncg], float (&sum)[ncg][4]) {
     const int t = threadIdx.x % 4;
@@ -685,6 +740,8 @@ static __device__ __forceinline__ void mmq_few_vec_dot(const char * const (&x)[2
         mmq_few_vec_dot_q45_K<type, ncg>(x, yf, sum);
     } else if constexpr (type == GGML_TYPE_Q6_K) {
         mmq_few_vec_dot_q6_K<ncg>(x, yf, sum);
+    } else if constexpr (type == GGML_TYPE_IQ3_XXS || type == GGML_TYPE_IQ2_S) {
+        mmq_few_vec_dot_glimmer<type, ncg>(x, yf, sum);
     } else if constexpr (type == GGML_TYPE_IQ3_S) {
         mmq_few_vec_dot_iq3_s<ncg>(x, yf, sum);
     } else if constexpr (type == GGML_TYPE_IQ4_XS) {
@@ -1612,6 +1669,12 @@ void ggml_cuda_mul_mat_q_few(ggml_backend_cuda_context & ctx, const ggml_tensor 
         case GGML_TYPE_Q6_K:
             launch_mul_mat_q_few_switch_ncg<GGML_TYPE_Q6_K>(src0, src1, dst, src1_q.get(), nullptr, x_scale_d, pairs.get(), npairs_max, ncg, stream);
             break;
+        case GGML_TYPE_IQ3_XXS:
+            launch_mul_mat_q_few_tall<GGML_TYPE_IQ3_XXS, false>(src0, src1, dst, src1_q.get(), nullptr, x_scale_d, stream);
+            break;
+        case GGML_TYPE_IQ2_S:
+            launch_mul_mat_q_few_tall<GGML_TYPE_IQ2_S, false>(src0, src1, dst, src1_q.get(), nullptr, x_scale_d, stream);
+            break;
         case GGML_TYPE_IQ3_S:
             launch_mul_mat_q_few_switch_ncg<GGML_TYPE_IQ3_S>(src0, src1, dst, src1_q.get(), nullptr, x_scale_d, pairs.get(), npairs_max, ncg, stream);
             break;
@@ -1696,6 +1759,8 @@ static int ggml_cuda_mmq_few_min_ncols(const ggml_type type, const int cc, const
         case GGML_TYPE_IQ4_NL: return 4;
         case GGML_TYPE_Q6_K:   return 4;
         case GGML_TYPE_Q8_0:   return 5;
+        case GGML_TYPE_IQ3_XXS:
+        case GGML_TYPE_IQ2_S:  return 16;
         case GGML_TYPE_IQ3_S:  return 5;
         case GGML_TYPE_IQ4_XS: return 6;
         default:               return 0;
@@ -1707,6 +1772,20 @@ bool ggml_cuda_should_use_mmq_few(const ggml_tensor * src0, const ggml_tensor * 
         return false;
     }
     const int64_t   ncols          = ids ? ids->ne[1] : src1->ne[1];
+    // Только FFN основной модели Custom11 при проверке 16 строк. Остальные размеры идут прежним путём.
+    if (src0->type == GGML_TYPE_IQ3_XXS || src0->type == GGML_TYPE_IQ2_S) {
+        static const bool verify = [] {
+            const char * opt = getenv("GGML_CUDA_GLIMMER_VERIFY");
+            return opt && strcmp(opt, "1") == 0;
+        }();
+        if (!verify || cc != GGML_CUDA_CC_BLACKWELL || ids || ncols != 16 ||
+                src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 ||
+                !ggml_is_matrix(src0) || !ggml_is_matrix(src1) ||
+                !((src0->ne[0] == 6656 && src0->ne[1] == 19968) ||
+                  (src0->ne[0] == 19968 && src0->ne[1] == 6656))) {
+            return false;
+        }
+    }
     const ggml_prec prec_requested = ggml_prec_get_src(dst, 1);
     // NVFP4: src1 precisions that MMQ does not take (e.g. F16 without GGML_CUDA_MMQ_PREC) stay with MMVQ and MMQ, like without few-row
     if (src0->type == GGML_TYPE_NVFP4 && !ggml_cuda_mmq_prec_src1_supported(prec_requested)) {

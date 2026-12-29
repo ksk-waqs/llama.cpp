@@ -241,11 +241,14 @@ test('ускоренный профиль не меняет остальные �
 });
 
 test('ускорения длинного входа и DFlash ограничены рабочим Glimmer 256K', () => {
-    const clean = serverEnv('test', { GGML_CUDA_FA_NO_MMA_QUANT: '1', GGML_CUDA_GLIMMER_LONG_PREFILL: '1', GGML_CUDA_GLIMMER_DFLASH: '1' });
+    const clean = serverEnv('test', { GGML_CUDA_FA_NO_MMA_QUANT: '1', GGML_CUDA_GLIMMER_LONG_PREFILL: '1',
+        GGML_CUDA_GLIMMER_DFLASH: '1', GGML_CUDA_GLIMMER_VERIFY: '1', LLAMA_GLIMMER_SPREAD: '1' });
     for (const name of ['glimmer','gsq','gsq256','custom11','custom58','lungo','base']) {
         const env = profileEnv(name, clean);
         assert.equal(env.GGML_CUDA_GLIMMER_LONG_PREFILL, name === 'glimmer' ? '1' : undefined);
         assert.equal(env.GGML_CUDA_GLIMMER_DFLASH, name === 'glimmer' ? '1' : undefined);
+        assert.equal(env.GGML_CUDA_GLIMMER_VERIFY, name === 'glimmer' ? '1' : undefined);
+        assert.equal(env.LLAMA_GLIMMER_SPREAD, name === 'glimmer' ? '1' : undefined);
         assert.equal(env.GGML_CUDA_FA_NO_MMA_QUANT, undefined);
     }
 });
@@ -297,7 +300,9 @@ test('обе сборки Glimmer сохраняют режим GSQ 128K и тр
     assert.equal(weightMode('gsq32'), 'gsq');
     assert.equal(weightMode('lungo'), 'lungo');
     assert.equal(weightMode('espresso'), 'espresso');
-    assert.deepEqual(profileEnv(defaultProfile, {}), { ...profileEnv('gsq', {}), GGML_CUDA_GLIMMER_LONG_PREFILL: '1', GGML_CUDA_GLIMMER_DFLASH: '1' });
+    assert.deepEqual(profileEnv(defaultProfile, {}), { ...profileEnv('gsq', {}),
+        GGML_CUDA_GLIMMER_LONG_PREFILL: '1', GGML_CUDA_GLIMMER_DFLASH: '1',
+        GGML_CUDA_GLIMMER_VERIFY: '1', LLAMA_GLIMMER_SPREAD: '1' });
     for (const [name, extra] of [['custom11', 472], ['custom58', 854]]) {
         assert.equal(preset(name, w), original.replace('model = base.gguf', 'model = ' + w[name]));
         assert.deepEqual(profileEnv(name, {}), profileEnv('gsq', {}));
@@ -337,6 +342,10 @@ test('фиксированный бюджет стенда требует нез
     }
     const files = { ...paths, custom11: '11.gguf', leanDraft: 'lean.gguf', mmproj: 'vision.gguf' };
     const current = profileEnv('glimmer', {}, bench);
+    assert.equal(current.LLAMA_GLIMMER_SPREAD, undefined);
+    assert.deepEqual(profileEnv('glimmer', {}, { ...bench, stockVerify: true }),
+        { ...current, GGML_CUDA_GLIMMER_VERIFY: '0' });
+    assert.equal(profileEnv('glimmer', {}, { stockVerify: true }).LLAMA_GLIMMER_SPREAD, undefined);
     assert.deepEqual(profileEnv('glimmer', {}, { ...bench, stockTopK: true }),
         { ...current, GGML_CUDA_GLIMMER_DFLASH: '0' });
     assert.match(preset('glimmer', files, full.additionalMiB, bench), /ctx-size = 262144\n/);

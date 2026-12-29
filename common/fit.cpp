@@ -771,21 +771,26 @@ static void common_params_fit_impl(
     };
 
     // На одной карте оставляем внимание и KV всех слоёв на GPU. У Glimmer 30B три
-    // равновеликих матрицы FFN на слой. Граф копий меняет размер рабочих буферов,
+    // матрицы FFN на слой. Граф копий меняет размер рабочих буферов,
     // поэтому оцениваем каждую пробную раскладку целиком, включая драфтер.
     if (glimmer_ffn && nd == 1 && hp_ngl == 52 && hp_nex == 0 && hp_nsk == 0 &&
             ntbo > hp_ngl && cparams->offload_kqv && cparams->op_offload) {
         const int64_t budget = sum_free - margins[0];
         const int n_mat = 3 * hp_ngl;
+        const char * opt = std::getenv("LLAMA_GLIMMER_SPREAD");
+        const bool spread = opt && std::string(opt) == "1";
         std::vector<llama_model_tensor_buft_override> trial(hp_ngl + 1);
         auto assign = [&](int count, llama_model_tensor_buft_override * dst) {
-            // Между группами передач нужны вычисления на карте. Равномерно
-            // распределяем группы по глубине, сохраняя соседство матриц FFN.
-            const int groups = (count + 2) / 3;
+            // Когда хватает одной передачи на слой, выносим только down. Тогда CUDA
+            // успевает загрузить следующую матрицу, пока GPU считает внимание и пару up/gate.
+            // При большем объёме сохраняем группы по три и прежний расчёт памяти.
+            const int step = spread && count <= hp_ngl ? 1 : 3;
+            const int groups = (count + step - 1) / step;
             int il = 0;
-            for (int left = count; left > 0; left -= 3, ++il) {
+            for (int left = count; left > 0; left -= step, ++il) {
                 const int layer = (2 * il + 1) * hp_ngl / (2 * groups);
-                const auto keep = left >= 3 ? LAYER_FRACTION_ATTN : left == 2 ? LAYER_FRACTION_UP : LAYER_FRACTION_GATE;
+                const int n = std::min(left, step);
+                const auto keep = n == 3 ? LAYER_FRACTION_ATTN : n == 2 ? LAYER_FRACTION_UP : LAYER_FRACTION_GATE;
                 dst[il] = {get_overflow_pattern(layer, keep), ggml_backend_cpu_buffer_type()};
             }
             dst[il] = {nullptr, nullptr};

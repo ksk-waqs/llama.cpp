@@ -624,6 +624,8 @@ export async function runServer(name, context, job) {
     const available = context.devices ? { ...memoryBudget(context.devices, device().gpu.initialFreeMiB, margin), ...hostMemory } : null;
     const sharedBench = context.sharedBench === true;
     const stockTopK = context.stockTopK === true;
+    const stockVerify = context.stockVerify === true;
+    if (stockVerify && (!job || name !== 'glimmer')) throw Error('Исходная проверка дерева доступна только на стенде Glimmer');
     if (stockTopK && (!job || name !== 'glimmer')) throw Error('Исходный TOP_K доступен только на стенде Glimmer');
     if (sharedBench && !job) throw Error('Бюджет стенда доступен только при сравнении');
     const budget = sharedBench ? sharedBenchBudget(available, name) : mapped ? mappedBudget(available) : available;
@@ -648,7 +650,7 @@ export async function runServer(name, context, job) {
     const child = spawn(binary, ['--host', host, '--port', String(port),
         '--models-preset', file + '.ini', '--models-max', '1', '--offline', '--no-ui', '--timeout', '7200',
         '--cors-origins', origin],
-        { cwd: dirname(binary), windowsHide: true, env: profileEnv(name, context.env, { sharedBench, stockTopK }), stdio: ['ignore', log, log] });
+        { cwd: dirname(binary), windowsHide: true, env: profileEnv(name, context.env, { sharedBench, stockTopK, stockVerify }), stdio: ['ignore', log, log] });
     const done = new Promise(resolve => {
         child.once('error', e => resolve(e.message));
         child.once('exit', (code, signal) => resolve('exit ' + (code ?? signal)));

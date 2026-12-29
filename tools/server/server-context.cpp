@@ -5277,9 +5277,16 @@ private:
         // note: the sync is done here too, so that the wait is also covered by the yield
         int ret = 0;
         queue_tasks.yield_to_queue([&]() {
+            static const bool trace_target = std::getenv("LLAMA_GLIMMER_TRACE_TARGET") != nullptr;
+            const bool tree = trace_target && slots.size() == 1 && !slots[0].spec_tree.empty() &&
+                    batch.view.size() == (int32_t) slots[0].spec_tree.nodes.size();
+            const int64_t start = tree ? ggml_time_us() : 0;
             ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
             if (ret == 0 && has_output) {
                 llama_synchronize(ctx_tgt);
+                if (tree) {
+                    SRV_INF("target tree rows=%d us=%" PRId64 "\n", (int) batch.view.size(), ggml_time_us() - start);
+                }
             }
         });
 
