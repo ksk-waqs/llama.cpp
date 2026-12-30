@@ -88,6 +88,33 @@ export function sharedBenchBudget(budget, name = 'gsq', exam = false) {
     return { ...budget, fitTargetMiB, additionalMiB: budget.additionalMiB + fitTargetMiB - budget.fitTargetMiB };
 }
 
+// Ограничение для парного замера в обычном режиме. Только увеличивает резерв
+// видеопамяти. Кэш и способ переноса матриц не меняются.
+export function projectBenchBudget(budget, deviceMiB) {
+    if (![deviceMiB, budget?.freeMiB, budget?.cudaFreeMiB, budget?.additionalMiB, budget?.fitTargetMiB,
+        budget?.ramFreeMiB, budget?.commitFreeMiB].every(x => Number.isSafeInteger(x) && x >= 0) ||
+        deviceMiB < glimmerBenchMiB.device || budget.cudaFreeMiB - budget.fitTargetMiB < deviceMiB ||
+        budget.freeMiB < deviceMiB + 512 + profile('glimmer').margin) {
+        throw Error('Недостаточно видеопамяти для заданного бюджета Glimmer');
+    }
+    const fitTargetMiB = budget.cudaFreeMiB - deviceMiB;
+    const capped = { ...budget, fitTargetMiB, additionalMiB: budget.additionalMiB + fitTargetMiB - budget.fitTargetMiB };
+    const warning = memoryWarning(capped, 'glimmer');
+    if (warning) throw Error(warning);
+    return capped;
+}
+
+// При полном размещении fit завершается до печати строки с числом FFN.
+export function projectBenchPlacement(memory, budget, deviceMiB) {
+    if (!Number.isSafeInteger(deviceMiB) || deviceMiB < glimmerBenchMiB.device ||
+        budget?.cudaFreeMiB - budget?.fitTargetMiB !== deviceMiB ||
+        memory.mappedFFN !== 0 || !memory.fitWithParent || memory.fitSkippedDraft ||
+        memory.gpuLayers?.[0]?.used !== 53 || !(memory.modelBuffersMiB?.CUDA0 > 0)) return false;
+    if (!memory.ffn) return !memory.modelBuffersMiB.CUDA_Host;
+    return memory.ffn.budgetMiB === deviceMiB && memory.ffn.total === 156 &&
+        Number.isInteger(memory.ffn.host) && memory.ffn.host >= 0 && memory.ffn.host <= 156;
+}
+
 export function mappedBudget(budget) {
     if (!Number.isFinite(budget?.commitFreeMiB) || !Number.isFinite(budget.ramFreeMiB)) {
         throw Error('The mapped profile needs Windows memory counters.');
@@ -633,9 +660,17 @@ export async function runServer(name, context, job) {
     const stockTopK = context.stockTopK === true;
     const stockVerify = context.stockVerify === true;
     if (stockVerify && (!job || name !== 'glimmer')) throw Error('Исходная проверка дерева доступна только на стенде Glimmer');
+    const { deviceMiB, keepPlacement = false } = context;
+    if (deviceMiB !== undefined && (!job || name !== 'glimmer' || sharedBench || stockTopK)) {
+        throw Error('Фиксация бюджета доступна только на обычном стенде Glimmer');
+    }
+    if (keepPlacement && (!stockVerify || deviceMiB === undefined)) {
+        throw Error('Для изоляции ядра нужны прежняя проверка дерева и фиксированный бюджет');
+    }
     if (stockTopK && (!job || name !== 'glimmer')) throw Error('Исходный TOP_K доступен только на стенде Glimmer');
     if (sharedBench && !job) throw Error('Бюджет стенда доступен только при сравнении');
-    const budget = sharedBench ? sharedBenchBudget(available, name, exam) : mapped ? mappedBudget(available) : available;
+    const budget = deviceMiB !== undefined ? projectBenchBudget(available, deviceMiB) :
+        sharedBench ? sharedBenchBudget(available, name, exam) : mapped ? mappedBudget(available) : available;
     if (budget) console.log('Memory before loading:', budget);
     const warning = sharedBench ? null : memoryWarning(budget, name);
     if (warning) console.warn(warning);
@@ -657,7 +692,7 @@ export async function runServer(name, context, job) {
     const child = spawn(binary, ['--host', host, '--port', String(port),
         '--models-preset', file + '.ini', '--models-max', '1', '--offline', '--no-ui', '--timeout', '7200',
         '--cors-origins', origin],
-        { cwd: dirname(binary), windowsHide: true, env: profileEnv(name, context.env, { sharedBench, stockTopK, stockVerify }), stdio: ['ignore', log, log] });
+        { cwd: dirname(binary), windowsHide: true, env: profileEnv(name, context.env, { sharedBench, stockTopK, stockVerify, keepPlacement }), stdio: ['ignore', log, log] });
     const done = new Promise(resolve => {
         child.once('error', e => resolve(e.message));
         child.once('exit', (code, signal) => resolve('exit ' + (code ?? signal)));
@@ -688,6 +723,9 @@ export async function runServer(name, context, job) {
         owned = ownsListener(child.pid);
         if (!owned) throw Error('Cannot confirm the owner of the Glimmer port.');
         const memory = allocation(await readFile(file + '.log', 'utf8'));
+        if (deviceMiB !== undefined && !projectBenchPlacement(memory, budget, deviceMiB)) {
+            throw Error('Размещение Glimmer не соответствует запрошенному бюджету ' + deviceMiB + ' МиБ');
+        }
         if (sharedBench && (!memory.ffn?.host || memory.ffn.budgetMiB !== sharedBenchLimits(name, exam).device ||
             memory.mappedFFN !== memory.ffn.host || !memory.modelBuffersMiB.CPU_Mapped || !memory.mappedVisionMiB)) {
             throw Error('Не подтверждено чтение FFN из файла при заданном бюджете карты');

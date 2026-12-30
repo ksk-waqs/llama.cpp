@@ -149,7 +149,7 @@ export function weightMode(name) {
 }
 
 // Переменные действуют только в дочерних процессах конкретного профиля.
-export function profileEnv(name, env, { sharedBench = false, stockTopK = false, stockVerify = false } = {}) {
+export function profileEnv(name, env, { sharedBench = false, stockTopK = false, stockVerify = false, keepPlacement = false } = {}) {
     const p = profile(name);
     if (!p.ffn) return env;
     return {
@@ -159,7 +159,7 @@ export function profileEnv(name, env, { sharedBench = false, stockTopK = false, 
             GGML_CUDA_GLIMMER_LONG_PREFILL: '1',
             GGML_CUDA_GLIMMER_DFLASH: stockTopK ? '0' : '1',
             GGML_CUDA_GLIMMER_VERIFY: stockVerify ? '0' : '1',
-            ...(!sharedBench && !stockVerify && { LLAMA_GLIMMER_SPREAD: '1' }),
+            ...(!sharedBench && (!stockVerify || keepPlacement) && { LLAMA_GLIMMER_SPREAD: '1' }),
         }),
         GGML_OP_OFFLOAD_MIN_BATCH: p.mapped ? '32' : '4',
         ...(p.prefetch && { LLAMA_GLIMMER_PREFETCH: '1' }),

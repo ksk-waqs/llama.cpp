@@ -8,7 +8,7 @@ import { createServer } from 'node:net';
 import { allocation, basaltInstanceKey, basaltReady, checkCommit, checkPort, getLoadedEdition, instanceKey, mappedBudget, memoryBudget, memoryWarning, minimumCommitMiB, ownsListener, pruneRunFolders, readCvecEnabled, readEdition, ready, resolveListenerPid, restoreSlotCache, saveCvecEnabled, saveEdition, savedProfile, saveSlotCache, selectGPU, serverEnv, serviceSignal, setLoadedEdition, stopService, triggerAnswerNow, tune, watchBasaltLoaded, watchLoaded } from './run.mjs';
 import { anyProfile, basaltConfig, childPort, defaultProfile, weightMode, editionName, isBasaltProfile, isEdition, isSupportedFtype, profile, profileEnv, profiles, preset, ranking, verdict } from './profiles.mjs';
 import { accountPath, configure, legacyProvider } from './pi.mjs';
-import { sharedBenchBudget, sharedBenchLimits, sharedBenchMiB } from './run.mjs';
+import { projectBenchBudget, projectBenchPlacement, sharedBenchBudget, sharedBenchLimits, sharedBenchMiB } from './run.mjs';
 
 const gpu = { name: 'NVIDIA GeForce RTX 5070 Ti' };
 test('Pi account directory matches the client for absolute paths and home aliases', () => {
@@ -313,6 +313,38 @@ test('обе сборки Glimmer сохраняют режим GSQ 128K и тр
         }
         assert.throws(() => checkCommit({ commitFreeMiB: 14000 + extra - 1 }, name));
     }
+});
+
+test('бюджет замера Glimmer сохраняет запас памяти и позволяет менять только ядро', () => {
+    const list = 'CUDA0: RTX 5070 Ti (16275 MiB, 15037 MiB free)';
+    const initial = { ...memoryBudget(list, 12968, 512), ramFreeMiB: 16128, commitFreeMiB: 31000 };
+    const fixed = projectBenchBudget(initial, 10972);
+    assert.equal(fixed.cudaFreeMiB - fixed.fitTargetMiB, 10972);
+    assert.equal(fixed.additionalMiB - initial.additionalMiB, 972);
+    assert.deepEqual(projectBenchBudget(initial, 11944), initial);
+    for (const invalid of [undefined, NaN, 0, -1, 10000.1, 9471, 11945]) {
+        assert.throws(() => projectBenchBudget(initial, invalid));
+    }
+    for (const delta of [{ ramFreeMiB: 0 }, { commitFreeMiB: 8000 }, { freeMiB: 11000 }, { cudaFreeMiB: NaN }]) {
+        assert.throws(() => projectBenchBudget({ ...initial, ...delta }, 10972));
+    }
+    const current = profileEnv('glimmer', {});
+    const kernel = profileEnv('glimmer', {}, { stockVerify: true, keepPlacement: true });
+    assert.equal(current.LLAMA_GLIMMER_SPREAD, '1');
+    assert.deepEqual(kernel, { ...current, GGML_CUDA_GLIMMER_VERIFY: '0' });
+});
+
+test('полное размещение на GPU подтверждается без строки FFN и только при заданном бюджете', () => {
+    const full = { mappedFFN: 0, fitWithParent: true, fitSkippedDraft: false, gpuLayers: [{ used: 53 }],
+        modelBuffersMiB: { CUDA0: 11500 } };
+    const budget = { cudaFreeMiB: 14999, fitTargetMiB: 1350 };
+    const valid = m => projectBenchPlacement({ ...full, ...m }, budget, 13649);
+    assert.ok(valid({}));
+    assert.ok(!projectBenchPlacement(full, budget, 13650));
+    assert.ok(valid({ ffn: { total: 156, host: 2, budgetMiB: 13649 } }));
+    for (const patch of [{ mappedFFN: 3 }, { fitSkippedDraft: true }, { fitWithParent: false },
+        { modelBuffersMiB: { CUDA0: 11100, CUDA_Host: 10 } }, { gpuLayers: [{ used: 50 }] },
+        { ffn: { host: 2, total: 156, budgetMiB: 13650 } }]) assert.ok(!valid(patch));
 });
 
 test('фиксированный бюджет стенда требует независимого запаса памяти и чтения FFN из файла', () => {
