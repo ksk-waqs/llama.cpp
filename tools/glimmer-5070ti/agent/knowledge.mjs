@@ -271,12 +271,12 @@ export function skillCatalog(available, cwd) {
 
 const sceneTopics = {
     'uv-baking': /\buv\b|разв[её]ртк|запек|\bbak(?:e|ing)\b/,
-    'lighting-rendering': /освещени|свет сцены|поставь свет|рендер|\b(?:lighting|cycles|eevee)\b/,
-    'hard-surface': /(?:объ[её]мн|3d).{0,22}икон|фаск|тв[её]рдотельн|хард[ -]?с[еу]рфейс|hard[ -]?surface/,
-    export: /экспорт|выгруз.{0,24}(?:сцен|модел)|\b(?:export|glb|gltf|fbx)\b/,
+    'lighting-rendering': /освещени|поставь свет|рендер|фокусн\p{L}* расстоян|(?:свет|камер\p{L}*) (?:в |для )?сцен|\b(?:lighting|cycles|eevee|focal length|area light)\b/u,
+    'hard-surface': /(?:объ[её]мн|3d).{0,22}икон|фаск|тв[её]рдотельн|хард[ -]?с[еу]рфейс|hard[ -]?surface|из квадов|\b(?:bevel|n-gons?|quads?)\b/,
+    export: /(?:экспорт|выгруз).{0,32}(?:сцен|модел|меш|3[дd]|ассет)|\b(?:glb|gltf|fbx|export (?:a |the )?(?:scene|mesh|model))\b/,
     'geometry-nodes': /geometry[ -]?nodes|геометрическ\p{L}* (?:нод|узл)/u,
     'grease-pencil': /grease[ -]?pencil/,
-    'texturing-shading': /текстурир|материал\p{L}* (?:сцен|модел)|шейдер\p{L}* (?:blender|материал)|\b(?:pbr|shading|texturing)\b/u,
+    'texturing-shading': /текстурир|материал\p{L}* (?:сцен|модел)|шейдер\p{L}* (?:blender|материал)|\b(?:pbr|shading|texturing|bsdf|roughness|principled|shader nodes)\b/u,
     'previs-storyboard': /превиз|раскадровк|\b(?:previs|storyboard)\b/,
     retopology: /ретополог|\bretopo/,
     animation: /анимаци\p{L}* (?:сцен|модел|движен|персонаж)|ключев\p{L}* кадр|\b(?:keyframes?|animation)\b/u,
@@ -285,6 +285,14 @@ const sceneTopics = {
     sculpting: /скульпт|\bsculpt/,
     hair: /волос|прич[её]ск|шерст|\bhair\b/,
 };
+
+// Фразы о сохранении UV и запрете рендера не задают дополнительных действий.
+function sceneActions(text) {
+    return text
+        .replace(/(?:не (?:запускай |делай |надо )?|без )рендер\p{L}*|\b(?:do not |don't |no )render(?:ing)?\b/gu, '')
+        .replace(/(?:не (?:меняй|трогай)|сохрани|оставь|keep|preserve|without changing) (?:(?:текущ\p{L}*|исходн\p{L}*|the|existing) )?(?:uvs?(?:[ -]разв[её]ртк\p{L}*)?|разв[её]ртк\p{L}*)/gu, '')
+        .replace(/\buvs? (?:сохрани|оставь|не (?:меняй|трогай)|unchanged)(?!\p{L})/gu, '');
+}
 
 // Тематические подсказки дополняют конкретное сообщение, а не постоянную часть запроса.
 export function requestedSkills(skills, prompt, scenes = false) {
@@ -298,12 +306,21 @@ export function requestedSkills(skills, prompt, scenes = false) {
     const web = svelte || includes('react', 'css', 'html', 'ui') || /интерфейс|в[её]рстк|дизайн-систем/.test(text);
     const topics = new Set();
     if (blender || scenes) {
+        const work = sceneActions(text);
         for (const [suffix, rule] of Object.entries(sceneTopics)) {
-            if (rule.test(text)) topics.add('scenario-blender-' + suffix);
+            if (rule.test(work)) topics.add('scenario-blender-' + suffix);
+        }
+        if (blender && /камер|объектив|источник\p{L}* свет|\b(?:camera|render|rendering)\b/u.test(work)) {
+            topics.add('scenario-blender-lighting-rendering');
+        }
+        if (blender && /экспорт|\bexport\b/.test(work)) topics.add('scenario-blender-export');
+        if (/карт\p{L}* нормал|\bnormal map\b/u.test(work) && !/запек|\bbak(?:e|ing)\b/.test(work)) {
+            topics.add('scenario-blender-texturing-shading');
         }
     }
     return skills.filter(({ name }) => names.has(name) ||
-        (topics.size ? topics.has(name) : blender && name.startsWith('scenario-blender-')) ||
+        // В проекте со сценами общий навык остаётся в основном каталоге.
+        (topics.size ? topics.has(name) : !scenes && blender && name.startsWith('scenario-blender-')) ||
         (minecraft && MC_SKILLS.has(name)) ||
         (web && ['impeccable', 'avoid-ai-design', 'modern-web-guidance'].includes(name)) ||
         (name === 'svelte-ui-craft' && svelte));

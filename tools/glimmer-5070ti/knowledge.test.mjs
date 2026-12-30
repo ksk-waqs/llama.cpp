@@ -109,6 +109,28 @@ test('Для точечного запроса к Blender не подмешив�
     assert.deepEqual(requestedSkills(all, 'Проверь $scenario-blender-hair'), [{ name: 'scenario-blender-hair' }]);
 });
 
+test('В проекте со сценами общие запросы не раскрывают все разделы Blender', () => {
+    const all = ['lighting-rendering', 'texturing-shading', 'export', 'hard-surface', 'hair', 'uv-baking']
+        .map(topic => ({ name: 'scenario-blender-' + topic }));
+    const cases = [
+        ['Уточни версию bpy.', []],
+        ['Открой .blend без рендера.', []],
+        ['Подготовь экспорт PNG и CSV.', []],
+        ['В Blender выставь камеру.', ['lighting-rendering']],
+        ['Проверь roughness у Principled BSDF. UV сохрани.', ['texturing-shading']],
+        ['В Blender подключи карту нормалей.', ['texturing-shading']],
+        ['Bake a normal map in Blender.', ['uv-baking']],
+        ['Сгладь фаски, сохрани исходную UV-развёртку.', ['hard-surface']],
+        ['Экспортируй сцену, UV не трогай.', ['export']],
+        ['Прочитай $scenario-blender-hair.', ['hair']],
+        ['В Blender настрой свет сцены и запекание.', ['lighting-rendering', 'uv-baking']],
+    ];
+    for (const [request, want] of cases) {
+        assert.deepEqual(requestedSkills(all, request, true).map(s => s.name),
+            want.map(suffix => 'scenario-blender-' + suffix), request);
+    }
+});
+
 test('Каталог смешанного проекта оставляет свой навык, к заданию добавляет точные разделы Blender', t => {
     const cwd = fixture(t, { 'scripts/blender/scene.py': 'import bpy', 'package.json': '{}' });
     const local = { name: 'scenario-blender-local', filePath: join(cwd, '.agents/skills/local/SKILL.md') };
