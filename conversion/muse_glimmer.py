@@ -64,7 +64,8 @@ class MuseGlimmerModel(TextModel):
 
         # Synthesize QK-norm weights to absorb qk_scale_factor.
         # MuseGlimmer implementation: scaleless RMSNorm followed by qk_scale_factor..
-        if bid is not None and name.endswith(f"model.layers.{bid}.self_attn.q_proj.weight"):
+        # Адаптер меняет проекции. Нормы Q/K уже записаны в базовой модели.
+        if not self.is_lora and bid is not None and name.endswith(f"model.layers.{bid}.self_attn.q_proj.weight"):
             head_dim = self.hparams["head_dim"]
             q_scale = float(self.hparams["qk_scale_factor"])
             yield (

@@ -130,6 +130,10 @@ class LoraTorchTensor:
     def dim(self) -> int:
         return len(self.shape)
 
+    @property
+    def ndim(self) -> int:
+        return self.dim()
+
     def contiguous(self) -> LoraTorchTensor:
         return LoraTorchTensor(
             self._lora_A.contiguous(),
@@ -409,6 +413,7 @@ if __name__ == '__main__':
 
         class LoraModel(model_class):  # ty: ignore[unsupported-base]
             model_arch = model_class.model_arch
+            is_lora = True
 
             lora_alpha: float
 

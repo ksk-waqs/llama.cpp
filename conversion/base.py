@@ -104,6 +104,7 @@ class ModelBase:
     dir_model_card: Path
     remote_hf_model_id: str | None
     target_model_dir: Path | None
+    is_lora: bool = False
 
     # subclasses should define this!
     model_arch: gguf.MODEL_ARCH
